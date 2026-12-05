@@ -32,6 +32,7 @@ chmod +x setup.sh
 | **Firefox web-ext** | Mozilla WebExtension CLI | Global npm package |
 | **Git** | Distributed version control system | APT repository |
 | **Go** | Latest stable Go compiler & tooling (`go`, `gofmt`) | Official precompiled binary (`go.dev/dl`) with GPG signature verification |
+| **HMJ Agent** | Terminal coding agent (`hmj`), installed and updated on every run | [hmj-agent](https://github.com/himanshu-mahendra-jain/hmj-agent) release installer |
 | **Node.js & npm** | Latest Node.js runtime & npm package manager | Official precompiled tarball (`nodejs.org/dist`) with GPG-signed SHA-256 verification |
 | **OpenJDK** | Latest GA Java Development Kit (`javac`, `java`) | Official OpenJDK precompiled binary (`jdk.java.net`) with SHA-256 verification |
 | **Playwright** | End-to-end testing framework with Chromium, Firefox & WebKit browser engines | Global npm package (`@playwright/test`) |
@@ -46,11 +47,11 @@ chmod +x setup.sh
 - **Modern Environment Integration**:
   - Sets up systemd user environment generators in `~/.config/environment.d/` (`android.conf`, `java.conf`, `local-bin.conf`, `node.conf`).
   - Loads environment configurations dynamically across login and interactive shells (`~/.profile`, `~/.bashrc`, and `~/.zshenv` for Zsh users) through a block between idempotent delimiters. The block reloads in every shell, so PATH survives Debian's `/etc/profile` resetting it in login shells, and drops duplicate PATH entries.
-  - Prioritizes security and privilege separation: system-wide toolchains (`go`, `gofmt`, `java`, `javac`) are linked into `/usr/local/bin`, while user-space binaries (`android`, `adb`, `fastboot`, `emulator`, `agy`, `claude`) remain securely scoped to the user's home and PATH without exposing user-owned binaries to root.
+  - Prioritizes security and privilege separation: system-wide toolchains (`go`, `gofmt`, `java`, `javac`) are linked into `/usr/local/bin`, while user-space binaries (`android`, `adb`, `fastboot`, `emulator`, `agy`, `claude`, `hmj`) remain securely scoped to the user's home and PATH without exposing user-owned binaries to root.
 - **System Cleanup**: Removes `vim` if installed (the minimal `vi` from `vim-tiny` is kept), then runs `apt-get autoremove -y` on every run to clear leftover dependencies (e.g. `vim-runtime`, `libsodium23`), including ones left by earlier removals. Note that `autoremove` also removes any other packages APT considers no longer needed; keep one with `sudo apt-mark manual <package>`.
 - **GPU Device Access**: Adds the target user to the `render` and `video` groups (when they exist) so GPU-accelerated tools can open `/dev/dri` in sessions without a logind seat, such as ChromeOS Linux, SSH or CI. The current session gets access right away via ACLs; new groups take effect after logging out or fully shutting down the Linux VM.
 - **KVM for the Android Emulator**: When hardware virtualization and `/dev/kvm` are available (including nested KVM on ChromeOS Linux), adds the target user to the `kvm` group, grants the current session access via an ACL, and verifies that `/dev/kvm` opens read/write. KVM is used only for Android emulator acceleration, so when it is missing or cannot be opened (e.g. VMs or platforms without nested virtualization) setup continues with a warning and the emulator runs without acceleration.
-- **Integrity Verification**: Go archives are checked against their GPG signature, made with Google's Linux package signing key, which is pinned by fingerprint. The Node.js checksum list is GPG-signed by a Node.js releaser; the releaser keys come from the [nodejs/release-keys](https://github.com/nodejs/release-keys) repository on GitHub, so a second origin vouches for them rather than a pinned fingerprint. OpenJDK publishes only a SHA-256 checksum next to each download, which catches a damaged download but not a tampered server. The Android CLI, Antigravity CLI and Claude Code installers do their own checks (or none) and run as published.
+- **Integrity Verification**: Go archives are checked against their GPG signature, made with Google's Linux package signing key, which is pinned by fingerprint. The Node.js checksum list is GPG-signed by a Node.js releaser; the releaser keys come from the [nodejs/release-keys](https://github.com/nodejs/release-keys) repository on GitHub, so a second origin vouches for them rather than a pinned fingerprint. OpenJDK publishes only a SHA-256 checksum next to each download, which catches a damaged download but not a tampered server. The Android CLI, Antigravity CLI, Claude Code and HMJ Agent installers do their own checks (or none) and run as published.
 - **Comprehensive Verification Suite**: Runs end-to-end execution checks on all installed compilers, SDKs, and CLI tools at the conclusion of the setup.
 
 ---
@@ -78,6 +79,7 @@ claude --version
 eglinfo -B -p surfaceless | grep 'OpenGL core profile renderer'   # llvmpipe = no GPU acceleration
 git --version
 go version
+hmj --version
 java -version && javac -version
 node --version && npm --version
 playwright --version

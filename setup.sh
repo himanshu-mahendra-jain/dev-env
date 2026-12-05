@@ -745,6 +745,41 @@ EOF
 echo "✓ User local bin PATH configured"
 
 # ------------------------------------------------------------
+# Install HMJ Agent
+# ------------------------------------------------------------
+
+HMJ_CLI="$TARGET_HOME/.local/bin/hmj"
+HMJ_INSTALLER_URL="https://raw.githubusercontent.com/himanshu-mahendra-jain/hmj-agent/main/install.sh"
+
+echo "Installing or updating HMJ Agent for user '$TARGET_USER'..."
+
+# The installer exits early when the latest release is already installed, so it
+# runs on every pass to pick up new releases.
+HMJ_INSTALLER_TMP="$(mktemp /tmp/hmj-install.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$HMJ_INSTALLER_TMP")
+
+if curl -fsSL -o "$HMJ_INSTALLER_TMP" "$HMJ_INSTALLER_URL" &&
+    chmod 644 "$HMJ_INSTALLER_TMP" &&
+    run_as_target env PATH="$TARGET_HOME/.local/bin:$PATH" sh "$HMJ_INSTALLER_TMP"; then
+    :
+elif [[ -x "$HMJ_CLI" ]]; then
+    echo "⚠ HMJ Agent update failed; keeping the existing version." >&2
+else
+    error "HMJ Agent installation failed."
+fi
+
+rm -f "$HMJ_INSTALLER_TMP"
+
+test -x "$HMJ_CLI" ||
+    error "HMJ Agent installation verification failed."
+
+hmj_version="$(
+    run_as_target "$HMJ_CLI" --version
+)"
+
+echo "✓ HMJ Agent verified: $hmj_version"
+
+# ------------------------------------------------------------
 # Install Go
 # ------------------------------------------------------------
 
@@ -1258,6 +1293,14 @@ go_version="$(go version 2>&1)"
 echo "$go_version"
 echo "gofmt: verified"
 echo "✓ Go verified"
+
+echo
+echo "HMJ Agent:"
+test -x "$HMJ_CLI" ||
+    error "HMJ Agent binary not found."
+
+run_as_target "$HMJ_CLI" --version
+echo "✓ HMJ Agent verified"
 
 echo
 echo "Node.js:"
