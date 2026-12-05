@@ -27,7 +27,7 @@ chmod +x setup.sh
 |---|---|---|
 | **Android SDK & CLI** | Android CLI, Platform-Tools (`adb`, `fastboot`), Build-Tools (`aapt`), Latest Platform, Android Emulator (no system images or virtual devices; `android emulator create <profile>` downloads the image it needs) | Google Android CLI installer |
 | **Antigravity CLI** | Google Antigravity CLI (`agy`), updated with `agy update` on every run | Official Google installer |
-| **Base Build & System Tools** | `acl` (`setfacl`, for immediate `/dev/kvm` and `/dev/dri` access), `android-sdk-platform-tools-common` (udev device rules for non-root `adb`/`fastboot`), `build-essential`, `ca-certificates`, `curl`, `gpg`, `gpgv` (release signature checks), `mesa-utils` (`eglinfo`, to check GPU acceleration), `unzip`, `zip` | APT repository |
+| **Base Build & System Tools** | `acl` (`setfacl`, for immediate `/dev/kvm` and `/dev/dri` access), `android-sdk-platform-tools-common` (udev device rules for non-root `adb`/`fastboot`), `build-essential`, `ca-certificates`, `curl`, `gpg`, `gpgv` (release signature checks), `libnss3` (required by the Android Emulator to start), `mesa-utils` (`eglinfo`, to check GPU acceleration), `unzip`, `zip` | APT repository |
 | **Claude Code** | Anthropic's agentic coding CLI (`claude`, in `/usr/bin`), updated by `apt-get upgrade` | Anthropic's signed APT repository (`latest` channel) |
 | **Firefox web-ext** | Mozilla WebExtension CLI | Global npm package |
 | **Git** | Distributed version control system | APT repository |
