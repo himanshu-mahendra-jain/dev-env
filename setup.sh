@@ -20,6 +20,29 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Writes a binary keyring holding only the given keys, by full fingerprint, taken
+# from a downloaded OpenPGP key file. Any other key in the file is left out, and the
+# call fails when a pinned key is missing. Callers use this keyring, never the file.
+make_pinned_keyring() {
+    local key_file="$1" keyring="$2"
+    shift 2
+    local gnupg_home fingerprint
+
+    gnupg_home="$(mktemp -d /tmp/dev-env-gnupg.XXXXXX)"
+    TMP_CLEANUP_PATHS+=("$gnupg_home")
+
+    gpg --homedir "$gnupg_home" --batch --quiet --no-autostart --import "$key_file" 2>/dev/null ||
+        return 1
+
+    for fingerprint in "$@"; do
+        gpg --homedir "$gnupg_home" --batch --no-autostart --list-keys "$fingerprint" >/dev/null 2>&1 ||
+            return 1
+    done
+
+    gpg --homedir "$gnupg_home" --batch --no-autostart --yes --output "$keyring" --export "$@" 2>/dev/null &&
+        test -s "$keyring"
+}
+
 # ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
@@ -149,6 +172,7 @@ PACKAGES=(
     curl
     git
     gpg
+    gpgv
     mesa-utils
     unzip
     zip
@@ -746,6 +770,8 @@ case "$(dpkg --print-architecture)" in
 esac
 GO_ARCHIVE="go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
 GO_URL="https://go.dev/dl/${GO_ARCHIVE}"
+GO_SIGNING_KEY_URL="https://dl.google.com/linux/linux_signing_key.pub"
+GO_SIGNING_KEY_FINGERPRINT="EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
 
 echo "Installing Go ${GO_VERSION}..."
 
@@ -778,24 +804,20 @@ else
     test -s "$GO_TMP" ||
         error "Go download failed."
 
-    if command -v python3 >/dev/null 2>&1; then
-        GO_SHA256="$(
-            curl -fsSL 'https://go.dev/dl/?mode=json' 2>/dev/null |
-                python3 -c "import json, sys; data = json.load(sys.stdin); print(next((f.get('sha256', '') for rel in data for f in rel.get('files', []) if f.get('filename') == sys.argv[1]), ''))" "$GO_ARCHIVE" || true
-        )"
-    else
-        GO_SHA256="$(
-            curl -fsSL 'https://go.dev/dl/?mode=json' 2>/dev/null |
-                awk -v file="$GO_ARCHIVE" '$0 ~ file {found=1} found && /"sha256":/ {gsub(/[",]/, "", $2); print $2; exit}' || true
-        )"
-    fi
-    [[ -n "$GO_SHA256" ]] ||
-        error "Could not determine SHA256 checksum for Go release $GO_ARCHIVE."
+    # Go releases are signed with Google's Linux package signing key. The key is
+    # pinned by fingerprint, so a server that swaps the archive cannot swap the key too.
+    curl -fsSL -o "$GO_TMP_DIR/$GO_ARCHIVE.asc" "$GO_URL.asc" ||
+        error "Failed to download the Go release signature from $GO_URL.asc."
+    curl -fsSL -o "$GO_TMP_DIR/google-signing-key.asc" "$GO_SIGNING_KEY_URL" ||
+        error "Failed to download Google's signing key from $GO_SIGNING_KEY_URL."
+    make_pinned_keyring "$GO_TMP_DIR/google-signing-key.asc" "$GO_TMP_DIR/google-signing-key.gpg" \
+        "$GO_SIGNING_KEY_FINGERPRINT" ||
+        error "The key at $GO_SIGNING_KEY_URL is not Google's signing key $GO_SIGNING_KEY_FINGERPRINT."
 
-    echo "$GO_SHA256  $GO_TMP" | sha256sum --check - >/dev/null 2>&1 ||
-        error "Go SHA256 checksum verification failed."
+    gpgv --keyring "$GO_TMP_DIR/google-signing-key.gpg" "$GO_TMP_DIR/$GO_ARCHIVE.asc" "$GO_TMP" >/dev/null 2>&1 ||
+        error "Go release signature verification failed."
 
-    echo "✓ Go release checksum verified"
+    echo "✓ Go release signature verified"
 
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "$GO_TMP"
@@ -828,9 +850,30 @@ case "$(dpkg --print-architecture)" in
         ;;
 esac
 
-# Official release checksums double as the source of the latest version.
+# Official release checksums double as the source of the latest version. The list
+# is GPG-signed by a Node.js releaser, whose keys come from the nodejs/release-keys
+# repository on GitHub. That is a second origin, so a tampered nodejs.org alone
+# cannot pass the check. Version, archive name and checksum are all read from the
+# signed text that gpgv writes out.
 NODE_DIST_URL="https://nodejs.org/dist/latest"
-NODE_SHASUMS="$(curl -fsSL "$NODE_DIST_URL/SHASUMS256.txt" 2>/dev/null || true)"
+NODE_RELEASE_KEYS_URL="https://raw.githubusercontent.com/nodejs/release-keys/HEAD/gpg-only-active-keys/pubring.kbx"
+
+NODE_VERIFY_DIR="$(mktemp -d /tmp/node-verify.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$NODE_VERIFY_DIR")
+
+curl -fsSL -o "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" "$NODE_DIST_URL/SHASUMS256.txt.asc" ||
+    error "Failed to download $NODE_DIST_URL/SHASUMS256.txt.asc."
+curl -fsSL -o "$NODE_VERIFY_DIR/release-keys.kbx" "$NODE_RELEASE_KEYS_URL" ||
+    error "Failed to download the Node.js release keys from $NODE_RELEASE_KEYS_URL."
+
+gpgv --keyring "$NODE_VERIFY_DIR/release-keys.kbx" \
+    --output "$NODE_VERIFY_DIR/SHASUMS256.txt" \
+    "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" >/dev/null 2>&1 ||
+    error "Node.js release list signature verification failed."
+
+echo "✓ Node.js release list signature verified"
+
+NODE_SHASUMS="$(cat "$NODE_VERIFY_DIR/SHASUMS256.txt")"
 
 NODE_SHASUM_LINE="$(
     grep -E "  node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NODE_ARCH}\.tar\.gz$" <<< "$NODE_SHASUMS" |
