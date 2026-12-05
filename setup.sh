@@ -780,6 +780,49 @@ hmj_version="$(
 echo "✓ HMJ Agent verified: $hmj_version"
 
 # ------------------------------------------------------------
+# Import GitHub's commit signing key
+# ------------------------------------------------------------
+
+# GitHub signs the commits it makes on github.com, such as merged pull requests,
+# with this key; importing it lets `git log --show-signature` and `git verify-commit`
+# check them. It is pinned by fingerprint. The file also holds GitHub's previous key,
+# which expired on 2024-01-16; it is left out, and removed from the keyring if an
+# earlier manual import (`curl https://github.com/web-flow.gpg | gpg --import`) added it.
+GITHUB_SIGNING_KEY_URL="https://github.com/web-flow.gpg"
+GITHUB_SIGNING_KEY_FINGERPRINT="968479A1AFF927E37D1A566BB5690EEEBB952194"
+GITHUB_EXPIRED_KEY_FINGERPRINT="5DE3E0509C47EA3CF04A42D34AEE18F83AFDEB23"
+
+echo "Importing GitHub's commit signing key for user '$TARGET_USER'..."
+
+GITHUB_KEY_TMP_DIR="$(mktemp -d /tmp/github-web-flow.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$GITHUB_KEY_TMP_DIR")
+
+curl -fsSL -o "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_SIGNING_KEY_URL" ||
+    error "Failed to download GitHub's commit signing key from $GITHUB_SIGNING_KEY_URL."
+
+make_pinned_keyring "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_KEY_TMP_DIR/web-flow.gpg" \
+    "$GITHUB_SIGNING_KEY_FINGERPRINT" ||
+    error "The file at $GITHUB_SIGNING_KEY_URL does not hold GitHub's signing key $GITHUB_SIGNING_KEY_FINGERPRINT."
+
+chmod 755 "$GITHUB_KEY_TMP_DIR"
+chmod 644 "$GITHUB_KEY_TMP_DIR/web-flow.gpg"
+run_as_target gpg --batch --quiet --import "$GITHUB_KEY_TMP_DIR/web-flow.gpg" ||
+    error "Failed to import GitHub's commit signing key."
+
+rm -rf "$GITHUB_KEY_TMP_DIR"
+
+run_as_target gpg --batch --list-keys "$GITHUB_SIGNING_KEY_FINGERPRINT" >/dev/null 2>&1 ||
+    error "GitHub's commit signing key verification failed."
+
+echo "✓ GitHub commit signing key imported: $GITHUB_SIGNING_KEY_FINGERPRINT"
+
+if run_as_target gpg --batch --list-keys "$GITHUB_EXPIRED_KEY_FINGERPRINT" >/dev/null 2>&1; then
+    run_as_target gpg --batch --yes --delete-keys "$GITHUB_EXPIRED_KEY_FINGERPRINT" ||
+        error "Failed to remove GitHub's expired signing key $GITHUB_EXPIRED_KEY_FINGERPRINT."
+    echo "✓ GitHub's expired signing key removed: $GITHUB_EXPIRED_KEY_FINGERPRINT"
+fi
+
+# ------------------------------------------------------------
 # Install Go
 # ------------------------------------------------------------
 
