@@ -690,10 +690,12 @@ ANTIGRAVITY_CLI="$TARGET_HOME/.local/bin/agy"
 
 echo "Installing Antigravity CLI for user '$TARGET_USER'..."
 
-# Re-run the installer only when the CLI binary is missing; otherwise the
-# existing installation is kept and merely verified below.
+# The installer refuses to run over an existing binary, so an installed CLI is
+# updated with its own `agy update`, which does nothing when it is already current.
 if [[ -x "$ANTIGRAVITY_CLI" ]]; then
-    echo "✓ Antigravity CLI already installed. Skipping download."
+    echo "Checking for Antigravity CLI updates..."
+    run_as_target "$ANTIGRAVITY_CLI" update </dev/null ||
+        echo "⚠ Antigravity CLI update failed; keeping the existing version." >&2
 else
     run_as_target bash -c \
         'curl -fsSL https://antigravity.google/cli/install.sh | bash'
