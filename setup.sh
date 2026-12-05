@@ -712,21 +712,65 @@ echo "✓ Antigravity CLI verified: $antigravity_version"
 # Install Claude Code
 # ------------------------------------------------------------
 
-CLAUDE_CLI="$TARGET_HOME/.local/bin/claude"
+# Installed from Anthropic's signed APT repository, so APT checks every install and
+# every update against Anthropic's release signing key, pinned here by fingerprint.
+# The `latest` channel serves each release as it ships, as the native installer does.
+# Updates arrive with `apt-get upgrade`, which this script runs on every pass.
+CLAUDE_CLI="/usr/bin/claude"
+CLAUDE_SIGNING_KEY_URL="https://downloads.claude.ai/keys/claude-code.asc"
+CLAUDE_SIGNING_KEY_FINGERPRINT="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+CLAUDE_APT_KEYRING="/etc/apt/keyrings/claude-code.gpg"
+CLAUDE_APT_SOURCE="/etc/apt/sources.list.d/claude-code.list"
+CLAUDE_APT_LINE="deb [signed-by=$CLAUDE_APT_KEYRING] https://downloads.claude.ai/claude-code/apt/latest latest main"
 
-echo "Installing Claude Code for user '$TARGET_USER'..."
+echo "Installing Claude Code from Anthropic's signed APT repository..."
 
-# Re-run the installer only when the CLI binary is missing; otherwise the
-# existing installation is kept and merely verified below.
-if [[ -x "$CLAUDE_CLI" ]]; then
-    echo "✓ Claude Code already installed. Skipping download."
-else
-    run_as_target env CLAUDE_INSTALL_ALLOW_SUDO=1 bash -c \
-        'curl -fsSL https://claude.ai/install.sh | bash'
-fi
+CLAUDE_KEY_TMP_DIR="$(mktemp -d /tmp/claude-code-key.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$CLAUDE_KEY_TMP_DIR")
+
+curl -fsSL -o "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_SIGNING_KEY_URL" ||
+    error "Failed to download the Claude Code signing key from $CLAUDE_SIGNING_KEY_URL."
+
+make_pinned_keyring "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" \
+    "$CLAUDE_SIGNING_KEY_FINGERPRINT" ||
+    error "The file at $CLAUDE_SIGNING_KEY_URL does not hold Anthropic's signing key $CLAUDE_SIGNING_KEY_FINGERPRINT."
+
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" "$CLAUDE_APT_KEYRING"
+rm -rf "$CLAUDE_KEY_TMP_DIR"
+
+echo "$CLAUDE_APT_LINE" > "$CLAUDE_APT_SOURCE"
+
+# Refresh only the Claude Code repository; the other lists were refreshed at the
+# start, and List-Cleanup=0 keeps them.
+env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get update \
+    -o Dir::Etc::sourcelist="$CLAUDE_APT_SOURCE" \
+    -o Dir::Etc::sourceparts=- \
+    -o APT::Get::List-Cleanup=0 ||
+    error "apt-get update failed for the Claude Code repository."
+env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y claude-code ||
+    error "Failed to install the claude-code package."
+
+dpkg-query -W -f='${Status}\n' claude-code 2>/dev/null | grep -q "install ok installed" ||
+    error "Package 'claude-code' is not installed."
 
 test -x "$CLAUDE_CLI" ||
     error "Claude Code installation verification failed."
+
+# A native install (launcher ~/.local/bin/claude, versions in ~/.local/share/claude)
+# comes first on PATH and would shadow the package, and it updates itself outside APT,
+# so it is removed. Settings in ~/.claude and ~/.claude.json are kept. A launcher that
+# is not the native installer's symlink is left alone with a warning.
+CLAUDE_NATIVE_LAUNCHER="$TARGET_HOME/.local/bin/claude"
+CLAUDE_NATIVE_VERSIONS="$TARGET_HOME/.local/share/claude"
+if [[ -L "$CLAUDE_NATIVE_LAUNCHER" &&
+    "$(readlink "$CLAUDE_NATIVE_LAUNCHER")" == "$CLAUDE_NATIVE_VERSIONS/versions/"* ]]; then
+    rm -f "$CLAUDE_NATIVE_LAUNCHER"
+    rm -rf "$CLAUDE_NATIVE_VERSIONS"
+    echo "✓ Removed the native Claude Code install; /usr/bin/claude replaces it"
+elif [[ -e "$CLAUDE_NATIVE_LAUNCHER" || -L "$CLAUDE_NATIVE_LAUNCHER" ]]; then
+    echo "⚠ $CLAUDE_NATIVE_LAUNCHER is not the native installer's launcher and shadows /usr/bin/claude; remove it to use the APT package." >&2
+fi
 
 claude_version="$(
     run_as_target "$CLAUDE_CLI" --version
