@@ -191,15 +191,18 @@ done
 echo "✓ Required packages installed"
 
 # Cleanup
-apt-get remove -y vim
-
-# Verify vim is removed
 if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
-    echo "✗ vim is still installed" >&2
-    exit 1
-fi
+    apt-get remove -y vim
 
-echo "✓ vim removed"
+    # Verify vim is removed
+    if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
+        error "vim is still installed."
+    fi
+
+    echo "✓ vim removed"
+else
+    echo "✓ vim not installed"
+fi
 
 # Remove packages no longer needed, including leftovers from earlier removals
 apt-get autoremove -y
@@ -509,6 +512,8 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install platform-tools
+
+    echo "✓ Android SDK platform-tools installed"
 fi
 
 if [[ -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ]]; then
@@ -519,6 +524,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install "$ANDROID_PLATFORM_PACKAGE"
+
+    test -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ||
+        error "Android SDK platform $ANDROID_PLATFORM_VERSION installation failed."
+
+    echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION installed"
 fi
 
 # Remove older stable platform packages after the latest platform is installed.
@@ -546,6 +556,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install "$ANDROID_BUILD_TOOLS_PACKAGE"
+
+    test -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ||
+        error "Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installation failed."
+
+    echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installed"
 fi
 
 # Remove older build-tools packages after the latest build-tools is installed.
@@ -592,14 +607,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install emulator
+
+    echo "✓ Android Emulator installed"
 fi
 
 chown -R "$TARGET_USER:$TARGET_GROUP" "$ANDROID_HOME"
-
-echo "✓ Android SDK platform-tools installed"
-echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION installed"
-echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installed"
-echo "✓ Android Emulator installed"
 
 # Configure Android SDK environment and platform-tools/emulator PATH
 run_as_target bash -c '
@@ -1061,9 +1073,6 @@ fi
 
 node_version="$(node --version)"
 npm_version="$(npm --version)"
-
-echo "✓ Node.js $node_version installed"
-echo "✓ npm $npm_version installed"
 
 # ------------------------------------------------------------
 # Update npm to the latest version
