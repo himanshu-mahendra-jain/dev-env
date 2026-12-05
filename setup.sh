@@ -20,6 +20,29 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Writes a binary keyring holding only the given keys, by full fingerprint, taken
+# from a downloaded OpenPGP key file. Any other key in the file is left out, and the
+# call fails when a pinned key is missing. Callers use this keyring, never the file.
+make_pinned_keyring() {
+    local key_file="$1" keyring="$2"
+    shift 2
+    local gnupg_home fingerprint
+
+    gnupg_home="$(mktemp -d /tmp/dev-env-gnupg.XXXXXX)"
+    TMP_CLEANUP_PATHS+=("$gnupg_home")
+
+    gpg --homedir "$gnupg_home" --batch --quiet --no-autostart --import "$key_file" 2>/dev/null ||
+        return 1
+
+    for fingerprint in "$@"; do
+        gpg --homedir "$gnupg_home" --batch --no-autostart --list-keys "$fingerprint" >/dev/null 2>&1 ||
+            return 1
+    done
+
+    gpg --homedir "$gnupg_home" --batch --no-autostart --yes --output "$keyring" --export "$@" 2>/dev/null &&
+        test -s "$keyring"
+}
+
 # ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
@@ -149,6 +172,7 @@ PACKAGES=(
     curl
     git
     gpg
+    gpgv
     mesa-utils
     unzip
     zip
@@ -167,15 +191,18 @@ done
 echo "✓ Required packages installed"
 
 # Cleanup
-apt-get remove -y vim
-
-# Verify vim is removed
 if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
-    echo "✗ vim is still installed" >&2
-    exit 1
-fi
+    apt-get remove -y vim
 
-echo "✓ vim removed"
+    # Verify vim is removed
+    if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
+        error "vim is still installed."
+    fi
+
+    echo "✓ vim removed"
+else
+    echo "✓ vim not installed"
+fi
 
 # Remove packages no longer needed, including leftovers from earlier removals
 apt-get autoremove -y
@@ -485,6 +512,8 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install platform-tools
+
+    echo "✓ Android SDK platform-tools installed"
 fi
 
 if [[ -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ]]; then
@@ -495,6 +524,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install "$ANDROID_PLATFORM_PACKAGE"
+
+    test -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ||
+        error "Android SDK platform $ANDROID_PLATFORM_VERSION installation failed."
+
+    echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION installed"
 fi
 
 # Remove older stable platform packages after the latest platform is installed.
@@ -522,6 +556,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install "$ANDROID_BUILD_TOOLS_PACKAGE"
+
+    test -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ||
+        error "Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installation failed."
+
+    echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installed"
 fi
 
 # Remove older build-tools packages after the latest build-tools is installed.
@@ -568,14 +607,11 @@ else
     run_as_target env \
         ANDROID_HOME="$ANDROID_HOME" \
         "$ANDROID_CLI" sdk install emulator
+
+    echo "✓ Android Emulator installed"
 fi
 
 chown -R "$TARGET_USER:$TARGET_GROUP" "$ANDROID_HOME"
-
-echo "✓ Android SDK platform-tools installed"
-echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION installed"
-echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installed"
-echo "✓ Android Emulator installed"
 
 # Configure Android SDK environment and platform-tools/emulator PATH
 run_as_target bash -c '
@@ -666,10 +702,12 @@ ANTIGRAVITY_CLI="$TARGET_HOME/.local/bin/agy"
 
 echo "Installing Antigravity CLI for user '$TARGET_USER'..."
 
-# Re-run the installer only when the CLI binary is missing; otherwise the
-# existing installation is kept and merely verified below.
+# The installer refuses to run over an existing binary, so an installed CLI is
+# updated with its own `agy update`, which does nothing when it is already current.
 if [[ -x "$ANTIGRAVITY_CLI" ]]; then
-    echo "✓ Antigravity CLI already installed. Skipping download."
+    echo "Checking for Antigravity CLI updates..."
+    run_as_target "$ANTIGRAVITY_CLI" update </dev/null ||
+        echo "⚠ Antigravity CLI update failed; keeping the existing version." >&2
 else
     run_as_target bash -c \
         'curl -fsSL https://antigravity.google/cli/install.sh | bash'
@@ -688,21 +726,65 @@ echo "✓ Antigravity CLI verified: $antigravity_version"
 # Install Claude Code
 # ------------------------------------------------------------
 
-CLAUDE_CLI="$TARGET_HOME/.local/bin/claude"
+# Installed from Anthropic's signed APT repository, so APT checks every install and
+# every update against Anthropic's release signing key, pinned here by fingerprint.
+# The `latest` channel serves each release as it ships, as the native installer does.
+# Updates arrive with `apt-get upgrade`, which this script runs on every pass.
+CLAUDE_CLI="/usr/bin/claude"
+CLAUDE_SIGNING_KEY_URL="https://downloads.claude.ai/keys/claude-code.asc"
+CLAUDE_SIGNING_KEY_FINGERPRINT="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+CLAUDE_APT_KEYRING="/etc/apt/keyrings/claude-code.gpg"
+CLAUDE_APT_SOURCE="/etc/apt/sources.list.d/claude-code.list"
+CLAUDE_APT_LINE="deb [signed-by=$CLAUDE_APT_KEYRING] https://downloads.claude.ai/claude-code/apt/latest latest main"
 
-echo "Installing Claude Code for user '$TARGET_USER'..."
+echo "Installing Claude Code from Anthropic's signed APT repository..."
 
-# Re-run the installer only when the CLI binary is missing; otherwise the
-# existing installation is kept and merely verified below.
-if [[ -x "$CLAUDE_CLI" ]]; then
-    echo "✓ Claude Code already installed. Skipping download."
-else
-    run_as_target env CLAUDE_INSTALL_ALLOW_SUDO=1 bash -c \
-        'curl -fsSL https://claude.ai/install.sh | bash'
-fi
+CLAUDE_KEY_TMP_DIR="$(mktemp -d /tmp/claude-code-key.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$CLAUDE_KEY_TMP_DIR")
+
+curl -fsSL -o "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_SIGNING_KEY_URL" ||
+    error "Failed to download the Claude Code signing key from $CLAUDE_SIGNING_KEY_URL."
+
+make_pinned_keyring "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" \
+    "$CLAUDE_SIGNING_KEY_FINGERPRINT" ||
+    error "The file at $CLAUDE_SIGNING_KEY_URL does not hold Anthropic's signing key $CLAUDE_SIGNING_KEY_FINGERPRINT."
+
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" "$CLAUDE_APT_KEYRING"
+rm -rf "$CLAUDE_KEY_TMP_DIR"
+
+echo "$CLAUDE_APT_LINE" > "$CLAUDE_APT_SOURCE"
+
+# Refresh only the Claude Code repository; the other lists were refreshed at the
+# start, and List-Cleanup=0 keeps them.
+env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get update \
+    -o Dir::Etc::sourcelist="$CLAUDE_APT_SOURCE" \
+    -o Dir::Etc::sourceparts=- \
+    -o APT::Get::List-Cleanup=0 ||
+    error "apt-get update failed for the Claude Code repository."
+env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y claude-code ||
+    error "Failed to install the claude-code package."
+
+dpkg-query -W -f='${Status}\n' claude-code 2>/dev/null | grep -q "install ok installed" ||
+    error "Package 'claude-code' is not installed."
 
 test -x "$CLAUDE_CLI" ||
     error "Claude Code installation verification failed."
+
+# A native install (launcher ~/.local/bin/claude, versions in ~/.local/share/claude)
+# comes first on PATH and would shadow the package, and it updates itself outside APT,
+# so it is removed. Settings in ~/.claude and ~/.claude.json are kept. A launcher that
+# is not the native installer's symlink is left alone with a warning.
+CLAUDE_NATIVE_LAUNCHER="$TARGET_HOME/.local/bin/claude"
+CLAUDE_NATIVE_VERSIONS="$TARGET_HOME/.local/share/claude"
+if [[ -L "$CLAUDE_NATIVE_LAUNCHER" &&
+    "$(readlink "$CLAUDE_NATIVE_LAUNCHER")" == "$CLAUDE_NATIVE_VERSIONS/versions/"* ]]; then
+    rm -f "$CLAUDE_NATIVE_LAUNCHER"
+    rm -rf "$CLAUDE_NATIVE_VERSIONS"
+    echo "✓ Removed the native Claude Code install; /usr/bin/claude replaces it"
+elif [[ -e "$CLAUDE_NATIVE_LAUNCHER" || -L "$CLAUDE_NATIVE_LAUNCHER" ]]; then
+    echo "⚠ $CLAUDE_NATIVE_LAUNCHER is not the native installer's launcher and shadows /usr/bin/claude; remove it to use the APT package." >&2
+fi
 
 claude_version="$(
     run_as_target "$CLAUDE_CLI" --version
@@ -719,6 +801,84 @@ EOF
 '
 
 echo "✓ User local bin PATH configured"
+
+# ------------------------------------------------------------
+# Install HMJ Agent
+# ------------------------------------------------------------
+
+HMJ_CLI="$TARGET_HOME/.local/bin/hmj"
+HMJ_INSTALLER_URL="https://raw.githubusercontent.com/himanshu-mahendra-jain/hmj-agent/main/install.sh"
+
+echo "Installing or updating HMJ Agent for user '$TARGET_USER'..."
+
+# The installer exits early when the latest release is already installed, so it
+# runs on every pass to pick up new releases.
+HMJ_INSTALLER_TMP="$(mktemp /tmp/hmj-install.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$HMJ_INSTALLER_TMP")
+
+if curl -fsSL -o "$HMJ_INSTALLER_TMP" "$HMJ_INSTALLER_URL" &&
+    chmod 644 "$HMJ_INSTALLER_TMP" &&
+    run_as_target env PATH="$TARGET_HOME/.local/bin:$PATH" sh "$HMJ_INSTALLER_TMP"; then
+    :
+elif [[ -x "$HMJ_CLI" ]]; then
+    echo "⚠ HMJ Agent update failed; keeping the existing version." >&2
+else
+    error "HMJ Agent installation failed."
+fi
+
+rm -f "$HMJ_INSTALLER_TMP"
+
+test -x "$HMJ_CLI" ||
+    error "HMJ Agent installation verification failed."
+
+hmj_version="$(
+    run_as_target "$HMJ_CLI" --version
+)"
+
+echo "✓ HMJ Agent verified: $hmj_version"
+
+# ------------------------------------------------------------
+# Import GitHub's commit signing key
+# ------------------------------------------------------------
+
+# GitHub signs the commits it makes on github.com, such as merged pull requests,
+# with this key; importing it lets `git log --show-signature` and `git verify-commit`
+# check them. It is pinned by fingerprint. The file also holds GitHub's previous key,
+# which expired on 2024-01-16; it is left out, and removed from the keyring if an
+# earlier manual import (`curl https://github.com/web-flow.gpg | gpg --import`) added it.
+GITHUB_SIGNING_KEY_URL="https://github.com/web-flow.gpg"
+GITHUB_SIGNING_KEY_FINGERPRINT="968479A1AFF927E37D1A566BB5690EEEBB952194"
+GITHUB_EXPIRED_KEY_FINGERPRINT="5DE3E0509C47EA3CF04A42D34AEE18F83AFDEB23"
+
+echo "Importing GitHub's commit signing key for user '$TARGET_USER'..."
+
+GITHUB_KEY_TMP_DIR="$(mktemp -d /tmp/github-web-flow.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$GITHUB_KEY_TMP_DIR")
+
+curl -fsSL -o "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_SIGNING_KEY_URL" ||
+    error "Failed to download GitHub's commit signing key from $GITHUB_SIGNING_KEY_URL."
+
+make_pinned_keyring "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_KEY_TMP_DIR/web-flow.gpg" \
+    "$GITHUB_SIGNING_KEY_FINGERPRINT" ||
+    error "The file at $GITHUB_SIGNING_KEY_URL does not hold GitHub's signing key $GITHUB_SIGNING_KEY_FINGERPRINT."
+
+chmod 755 "$GITHUB_KEY_TMP_DIR"
+chmod 644 "$GITHUB_KEY_TMP_DIR/web-flow.gpg"
+run_as_target gpg --batch --quiet --import "$GITHUB_KEY_TMP_DIR/web-flow.gpg" ||
+    error "Failed to import GitHub's commit signing key."
+
+rm -rf "$GITHUB_KEY_TMP_DIR"
+
+run_as_target gpg --batch --list-keys "$GITHUB_SIGNING_KEY_FINGERPRINT" >/dev/null 2>&1 ||
+    error "GitHub's commit signing key verification failed."
+
+echo "✓ GitHub commit signing key imported: $GITHUB_SIGNING_KEY_FINGERPRINT"
+
+if run_as_target gpg --batch --list-keys "$GITHUB_EXPIRED_KEY_FINGERPRINT" >/dev/null 2>&1; then
+    run_as_target gpg --batch --yes --delete-keys "$GITHUB_EXPIRED_KEY_FINGERPRINT" ||
+        error "Failed to remove GitHub's expired signing key $GITHUB_EXPIRED_KEY_FINGERPRINT."
+    echo "✓ GitHub's expired signing key removed: $GITHUB_EXPIRED_KEY_FINGERPRINT"
+fi
 
 # ------------------------------------------------------------
 # Install Go
@@ -746,6 +906,8 @@ case "$(dpkg --print-architecture)" in
 esac
 GO_ARCHIVE="go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
 GO_URL="https://go.dev/dl/${GO_ARCHIVE}"
+GO_SIGNING_KEY_URL="https://dl.google.com/linux/linux_signing_key.pub"
+GO_SIGNING_KEY_FINGERPRINT="EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
 
 echo "Installing Go ${GO_VERSION}..."
 
@@ -778,24 +940,20 @@ else
     test -s "$GO_TMP" ||
         error "Go download failed."
 
-    if command -v python3 >/dev/null 2>&1; then
-        GO_SHA256="$(
-            curl -fsSL 'https://go.dev/dl/?mode=json' 2>/dev/null |
-                python3 -c "import json, sys; data = json.load(sys.stdin); print(next((f.get('sha256', '') for rel in data for f in rel.get('files', []) if f.get('filename') == sys.argv[1]), ''))" "$GO_ARCHIVE" || true
-        )"
-    else
-        GO_SHA256="$(
-            curl -fsSL 'https://go.dev/dl/?mode=json' 2>/dev/null |
-                awk -v file="$GO_ARCHIVE" '$0 ~ file {found=1} found && /"sha256":/ {gsub(/[",]/, "", $2); print $2; exit}' || true
-        )"
-    fi
-    [[ -n "$GO_SHA256" ]] ||
-        error "Could not determine SHA256 checksum for Go release $GO_ARCHIVE."
+    # Go releases are signed with Google's Linux package signing key. The key is
+    # pinned by fingerprint, so a server that swaps the archive cannot swap the key too.
+    curl -fsSL -o "$GO_TMP_DIR/$GO_ARCHIVE.asc" "$GO_URL.asc" ||
+        error "Failed to download the Go release signature from $GO_URL.asc."
+    curl -fsSL -o "$GO_TMP_DIR/google-signing-key.asc" "$GO_SIGNING_KEY_URL" ||
+        error "Failed to download Google's signing key from $GO_SIGNING_KEY_URL."
+    make_pinned_keyring "$GO_TMP_DIR/google-signing-key.asc" "$GO_TMP_DIR/google-signing-key.gpg" \
+        "$GO_SIGNING_KEY_FINGERPRINT" ||
+        error "The key at $GO_SIGNING_KEY_URL is not Google's signing key $GO_SIGNING_KEY_FINGERPRINT."
 
-    echo "$GO_SHA256  $GO_TMP" | sha256sum --check - >/dev/null 2>&1 ||
-        error "Go SHA256 checksum verification failed."
+    gpgv --keyring "$GO_TMP_DIR/google-signing-key.gpg" "$GO_TMP_DIR/$GO_ARCHIVE.asc" "$GO_TMP" >/dev/null 2>&1 ||
+        error "Go release signature verification failed."
 
-    echo "✓ Go release checksum verified"
+    echo "✓ Go release signature verified"
 
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "$GO_TMP"
@@ -828,9 +986,30 @@ case "$(dpkg --print-architecture)" in
         ;;
 esac
 
-# Official release checksums double as the source of the latest version.
+# Official release checksums double as the source of the latest version. The list
+# is GPG-signed by a Node.js releaser, whose keys come from the nodejs/release-keys
+# repository on GitHub. That is a second origin, so a tampered nodejs.org alone
+# cannot pass the check. Version, archive name and checksum are all read from the
+# signed text that gpgv writes out.
 NODE_DIST_URL="https://nodejs.org/dist/latest"
-NODE_SHASUMS="$(curl -fsSL "$NODE_DIST_URL/SHASUMS256.txt" 2>/dev/null || true)"
+NODE_RELEASE_KEYS_URL="https://raw.githubusercontent.com/nodejs/release-keys/HEAD/gpg-only-active-keys/pubring.kbx"
+
+NODE_VERIFY_DIR="$(mktemp -d /tmp/node-verify.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$NODE_VERIFY_DIR")
+
+curl -fsSL -o "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" "$NODE_DIST_URL/SHASUMS256.txt.asc" ||
+    error "Failed to download $NODE_DIST_URL/SHASUMS256.txt.asc."
+curl -fsSL -o "$NODE_VERIFY_DIR/release-keys.kbx" "$NODE_RELEASE_KEYS_URL" ||
+    error "Failed to download the Node.js release keys from $NODE_RELEASE_KEYS_URL."
+
+gpgv --keyring "$NODE_VERIFY_DIR/release-keys.kbx" \
+    --output "$NODE_VERIFY_DIR/SHASUMS256.txt" \
+    "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" >/dev/null 2>&1 ||
+    error "Node.js release list signature verification failed."
+
+echo "✓ Node.js release list signature verified"
+
+NODE_SHASUMS="$(cat "$NODE_VERIFY_DIR/SHASUMS256.txt")"
 
 NODE_SHASUM_LINE="$(
     grep -E "  node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NODE_ARCH}\.tar\.gz$" <<< "$NODE_SHASUMS" |
@@ -894,9 +1073,6 @@ fi
 
 node_version="$(node --version)"
 npm_version="$(npm --version)"
-
-echo "✓ Node.js $node_version installed"
-echo "✓ npm $npm_version installed"
 
 # ------------------------------------------------------------
 # Update npm to the latest version
@@ -1215,6 +1391,14 @@ go_version="$(go version 2>&1)"
 echo "$go_version"
 echo "gofmt: verified"
 echo "✓ Go verified"
+
+echo
+echo "HMJ Agent:"
+test -x "$HMJ_CLI" ||
+    error "HMJ Agent binary not found."
+
+run_as_target "$HMJ_CLI" --version
+echo "✓ HMJ Agent verified"
 
 echo
 echo "Node.js:"
