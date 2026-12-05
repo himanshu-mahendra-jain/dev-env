@@ -172,6 +172,7 @@ PACKAGES=(
     curl
     git
     gpg
+    gpg-agent
     gpgv
     libnss3
     mesa-utils
