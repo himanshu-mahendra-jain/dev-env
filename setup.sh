@@ -176,6 +176,7 @@ PACKAGES=(
     gpgv
     libnss3
     mesa-utils
+    openjdk-25-jdk-headless
     unzip
     zip
 )
@@ -249,115 +250,11 @@ if [[ "$TARGET_USER" != "root" ]]; then
 fi
 
 # ------------------------------------------------------------
-# Install OpenJDK
+# Configure OpenJDK
 # ------------------------------------------------------------
 
-JAVA_VERSION="$(
-    curl -fsSL https://jdk.java.net/ 2>/dev/null |
-        awk -F 'href="\\./' '/GA Releases/ {for(i=2;i<=NF;i++){if($i~/^[0-9]+\//){sub(/\/.*$/,"",$i);print $i;exit}}}' || true
-)"
-[[ -n "$JAVA_VERSION" ]] ||
-    JAVA_VERSION="$(
-        curl -fsSL https://jdk.java.net/ 2>/dev/null |
-            grep -o 'GA Releases</div><div class="link"><a href="\./[0-9]\+/' |
-            grep -o '[0-9]\+' |
-            head -n 1 || true
-    )"
-
-[[ "$JAVA_VERSION" =~ ^[0-9]+$ ]] ||
-    error "Could not determine the latest OpenJDK GA version from https://jdk.java.net/."
-
-case "$(dpkg --print-architecture)" in
-    amd64)
-        JAVA_ARCH="x64"
-        ;;
-    arm64)
-        JAVA_ARCH="aarch64"
-        ;;
-    *)
-        error "Unsupported architecture for OpenJDK: $(dpkg --print-architecture)"
-        ;;
-esac
-
-JAVA_URL="$(
-    curl -fsSL "https://jdk.java.net/${JAVA_VERSION}/" 2>/dev/null |
-        grep -oE "https://download\.java\.net/java/GA/jdk${JAVA_VERSION}(\.[0-9]+)*/[^\"]*linux-${JAVA_ARCH}_bin\.tar\.gz" |
-        head -n 1 || true
-)"
-
-[[ -n "$JAVA_URL" ]] ||
-    error "Could not determine OpenJDK ${JAVA_VERSION} download URL from https://jdk.java.net/${JAVA_VERSION}/."
-
-echo "Installing OpenJDK ${JAVA_VERSION}..."
-
-JDK_DIR="/usr/local/jdk-${JAVA_VERSION}"
-
-if [[ -d "$JDK_DIR" && -f "$JDK_DIR/.installed-from" && "$(<"$JDK_DIR/.installed-from")" == "$JAVA_URL" && -x "$JDK_DIR/bin/java" && -x "$JDK_DIR/bin/javac" ]]; then
-    echo "✓ OpenJDK ${JAVA_VERSION} (latest build) already installed. Skipping download."
-else
-    if [[ -d "$JDK_DIR" ]]; then
-        echo "Updating OpenJDK ${JAVA_VERSION} to latest build..."
-    else
-        echo "Downloading OpenJDK ${JAVA_VERSION}..."
-    fi
-
-    JAVA_SHA256_URL="${JAVA_URL}.sha256"
-
-    JAVA_TMP_DIR="$(mktemp -d /tmp/java-install.XXXXXX)"
-    TMP_CLEANUP_PATHS+=("$JAVA_TMP_DIR")
-    JAVA_ARCHIVE="openjdk-${JAVA_VERSION}_linux-${JAVA_ARCH}_bin.tar.gz"
-
-    curl -fSL \
-        -o "$JAVA_TMP_DIR/$JAVA_ARCHIVE" \
-        "$JAVA_URL"
-
-    test -s "$JAVA_TMP_DIR/$JAVA_ARCHIVE" ||
-        error "OpenJDK download failed."
-
-    EXPECTED_SHA256="$(curl -fsSL "$JAVA_SHA256_URL" 2>/dev/null | awk '{print $1}' || true)"
-    [[ -n "$EXPECTED_SHA256" ]] ||
-        error "Failed to download OpenJDK ${JAVA_VERSION} SHA256 checksum."
-
-    (
-        cd "$JAVA_TMP_DIR"
-        echo "$EXPECTED_SHA256  $JAVA_ARCHIVE" | sha256sum --check - >/dev/null 2>&1
-    ) || error "OpenJDK ${JAVA_VERSION} SHA256 checksum verification failed."
-    echo "✓ OpenJDK ${JAVA_VERSION} release checksum verified"
-
-    # Extract to temp dir to dynamically detect top-level folder name
-    JAVA_EXTRACT_DIR="$(mktemp -d /tmp/jdk-extract.XXXXXX)"
-    TMP_CLEANUP_PATHS+=("$JAVA_EXTRACT_DIR")
-    tar -C "$JAVA_EXTRACT_DIR" -xzf "$JAVA_TMP_DIR/$JAVA_ARCHIVE"
-    EXTRACTED_JDK_DIR="$(find "$JAVA_EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [[ -n "$EXTRACTED_JDK_DIR" && -d "$EXTRACTED_JDK_DIR" ]] ||
-        error "Failed to detect extracted OpenJDK directory from archive."
-
-    rm -rf "$JDK_DIR"
-    mv "$EXTRACTED_JDK_DIR" "$JDK_DIR"
-    rm -rf "$JAVA_EXTRACT_DIR" "$JAVA_TMP_DIR"
-
-    test -x "$JDK_DIR/bin/java" ||
-        error "OpenJDK java binary not found."
-
-    test -x "$JDK_DIR/bin/javac" ||
-        error "OpenJDK javac binary not found."
-
-    echo "$JAVA_URL" > "$JDK_DIR/.installed-from"
-
-    echo "✓ OpenJDK ${JAVA_VERSION} installed"
-fi
-
-# Remove older OpenJDK installation directories under /usr/local
-for old_jdk in /usr/local/jdk-*; do
-    [[ -d "$old_jdk" ]] || continue
-
-    old_version="${old_jdk##*/jdk-}"
-
-    if [[ "$old_version" != "$JAVA_VERSION" ]]; then
-        echo "Removing old OpenJDK ${old_version}..."
-        rm -rf "$old_jdk"
-    fi
-done
+# OpenJDK 25 comes from APT (openjdk-25-jdk-headless in PACKAGES) and is
+# updated by apt-get upgrade, so java and javac resolve to /usr/bin.
 
 # Purge residual configuration files from removed OpenJDK packages
 RESIDUAL_JDK_PACKAGES=()
@@ -370,21 +267,13 @@ if (( ${#RESIDUAL_JDK_PACKAGES[@]} > 0 )); then
     dpkg --purge "${RESIDUAL_JDK_PACKAGES[@]}"
 fi
 
-for bin in "/usr/local/jdk-${JAVA_VERSION}/bin/"*; do
-    [[ -x "$bin" ]] || continue
-    ln -sf "$bin" "/usr/local/bin/$(basename "$bin")"
-done
+export JAVA_HOME="/usr/lib/jvm/java-25-openjdk-$(dpkg --print-architecture)"
 
-# Remove dangling JDK symlinks in /usr/local/bin
-find /usr/local/bin -xtype l -lname '/usr/local/jdk-*' -delete
+test -x "$JAVA_HOME/bin/java" ||
+    error "OpenJDK 25 java binary not found in $JAVA_HOME."
 
-test -x /usr/local/bin/java ||
-    error "OpenJDK java system symlink not found."
-
-test -x /usr/local/bin/javac ||
-    error "OpenJDK javac system symlink not found."
-
-export JAVA_HOME="/usr/local/jdk-${JAVA_VERSION}"
+test -x "$JAVA_HOME/bin/javac" ||
+    error "OpenJDK 25 javac binary not found in $JAVA_HOME."
 
 run_as_target bash -c "
     mkdir -p \"\$HOME/.config/environment.d\"
@@ -394,7 +283,7 @@ JAVA_HOME=$JAVA_HOME
 EOF
 "
 
-echo "✓ OpenJDK JAVA_HOME configured"
+echo "✓ OpenJDK 25 JAVA_HOME configured: $JAVA_HOME"
 
 # ------------------------------------------------------------
 # Install Android CLI
@@ -1420,20 +1309,19 @@ test -x "$JAVA_HOME/bin/java" ||
 test -x "$JAVA_HOME/bin/javac" ||
     error "OpenJDK javac binary not found."
 
-test -x /usr/local/bin/java ||
-    error "OpenJDK java system symlink not found."
-
-test -x /usr/local/bin/javac ||
-    error "OpenJDK javac system symlink not found."
-
-java -version >/dev/null 2>&1 ||
+java_version="$(java -version 2>&1 | head -n 1)" ||
     error "OpenJDK installation verification failed."
 
-javac -version >/dev/null 2>&1 ||
+javac_version="$(javac -version 2>&1)" ||
     error "OpenJDK compiler verification failed."
 
-java_version="$(java -version 2>&1 | head -n 1)"
-javac_version="$(javac -version 2>&1)"
+# java and javac on PATH must be OpenJDK 25, not another JDK chosen with
+# update-alternatives or installed earlier on PATH.
+[[ "$java_version" == *'version "25'* ]] ||
+    error "java on PATH is not OpenJDK 25: $java_version ($(command -v java))"
+
+[[ "$javac_version" == "javac 25"* ]] ||
+    error "javac on PATH is not OpenJDK 25: $javac_version ($(command -v javac))"
 
 echo "$java_version"
 echo "$javac_version"
