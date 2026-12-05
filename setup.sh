@@ -173,6 +173,7 @@ PACKAGES=(
     git
     gpg
     gpgv
+    libnss3
     mesa-utils
     unzip
     zip
@@ -648,7 +649,7 @@ test -x "$ANDROID_HOME/platform-tools/fastboot" ||
 test -x "$ANDROID_HOME/emulator/emulator" ||
     error "Android Emulator installation verification failed."
 
-run_as_target "$ANDROID_HOME/emulator/emulator" -version >/dev/null 2>&1 ||
+run_as_target "$ANDROID_HOME/emulator/emulator" -version >/dev/null ||
     error "Android Emulator execution verification failed."
 
 echo "✓ Android CLI verified"
@@ -1324,7 +1325,7 @@ fastboot_version="$(
 )"
 
 emulator_version="$(
-    run_as_target "$ANDROID_HOME/emulator/emulator" -version 2>/dev/null
+    run_as_target "$ANDROID_HOME/emulator/emulator" -version
 )"
 
 echo "Android CLI: $android_version"
