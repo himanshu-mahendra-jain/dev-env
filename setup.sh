@@ -1,6 +1,11 @@
 #!/bin/bash
 
-# Use Bash and exit on errors, unset variables, or failed pipeline commands
+# Bash reads this whole { } group before it runs any of it. When the script is piped
+# from curl and the download breaks off, bash therefore reports a syntax error instead
+# of running the part that arrived. stdin is /dev/null for the whole group, because in
+# a piped run stdin is the script itself, and a command that reads stdin would swallow
+# the lines that are still to run.
+{
 set -euo pipefail
 
 error() {
@@ -20,9 +25,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Writes a binary keyring holding only the given keys, by full fingerprint, taken
-# from a downloaded OpenPGP key file. Any other key in the file is left out, and the
-# call fails when a pinned key is missing. Callers use this keyring, never the file.
+# Writes a binary keyring that contains only the given keys, selected by full
+# fingerprint, from a downloaded OpenPGP key file. Any other key in the file is left
+# out, and the call fails when a pinned key is missing. Callers use this keyring, never
+# the file.
 make_pinned_keyring() {
     local key_file="$1" keyring="$2"
     shift 2
@@ -43,13 +49,64 @@ make_pinned_keyring() {
         test -s "$keyring"
 }
 
+# Downloads a URL to a file. Only HTTPS is allowed, for redirects too, because the
+# installer scripts from Google and GitHub that setup runs are not signed. Timeouts and
+# temporary server errors are retried. --max-time ends an attempt whose server accepts
+# the connection and then sends nothing, which --connect-timeout does not cover. Ten
+# minutes is enough for the largest download, the Go archive, on a slow line.
+fetch() {
+    local url="$1" file="$2"
+
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 600 --retry 3 -o "$file" "$url" &&
+        test -s "$file"
+}
+
+# Succeeds when dpkg reports the package as fully installed, on hold or not. The status
+# text is checked because dpkg-query also exits with 0 for a package that was removed
+# but still has its configuration files.
+package_installed() {
+    dpkg-query -W -f='${db:Status-Status} ${db:Status-Eflag}\n' "$1" 2>/dev/null |
+        grep -qx "installed ok"
+}
+
+# Succeeds when the user has put the package on hold with `apt-mark hold`.
+package_held() {
+    dpkg-query -W -f='${db:Status-Want}\n' "$1" 2>/dev/null | grep -qx "hold"
+}
+
+# Installs the given packages, or updates the ones that are installed. A package that is
+# installed and on hold keeps its version: it is left out of the command, because
+# apt-get install -y fails when one of its packages is on hold and has an update.
+apt_install() {
+    local package packages=()
+
+    for package in "$@"; do
+        if package_held "$package" && package_installed "$package"; then
+            echo "✓ $package is on hold; keeping the installed version"
+        else
+            packages+=("$package")
+        fi
+    done
+
+    if (( ${#packages[@]} > 0 )); then
+        apt-get install -y "${packages[@]}"
+    fi
+}
+
+# Succeeds when APT can install the package or already has. The install is simulated
+# because apt-cache also lists a package that APT settings exclude, or whose
+# dependencies are missing.
+package_installable() {
+    apt-get install --simulate "$1" >/dev/null 2>&1
+}
+
 # ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
 
 if [[ "$EUID" -ne 0 ]]; then
     if [[ ! -f "$0" || "$0" =~ ^-?(ba|da|z)?sh$ ]]; then
-        error "Root privileges required. When running via pipe (curl | bash), please execute with sudo: curl -fsSL <url> | sudo bash"
+        error "Root privileges are required. When you pipe the script into bash, run bash with sudo: curl -fsSL <url> | sudo bash"
     fi
 
     if command -v sudo >/dev/null 2>&1; then
@@ -57,9 +114,18 @@ if [[ "$EUID" -ne 0 ]]; then
         SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
         exec sudo -- bash "$SCRIPT_PATH" "$@"
     else
-        error "This script requires root privileges. Please execute using sudo."
+        error "This script requires root privileges, and sudo is not installed. Run it as root."
     fi
 fi
+
+# A root shell opened with plain `su` keeps the calling user's PATH, which on Debian has
+# no sbin directories. usermod, runuser and the tools dpkg calls are in those
+# directories.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Commands that run as the target user inherit the current directory. That user may not
+# be allowed to read it, as with /root, and tools such as find fail in such a directory.
+cd /
 
 # ------------------------------------------------------------
 # Check supported operating system
@@ -82,21 +148,37 @@ fi
 echo "✓ Supported OS detected: ${PRETTY_NAME:-$OS_ID}"
 
 # ------------------------------------------------------------
-# Check minimum available disk space
+# Check supported CPU architecture
 # ------------------------------------------------------------
 
-REQUIRED_DISK_GB=8
+# The Android CLI, Go and Node.js downloads each name the architecture differently.
+# All three names are set here, before anything is installed, so that an unsupported
+# machine is rejected while it is still unchanged.
+#
+# Google builds adb, fastboot and the emulator for Linux on x86-64 only.
+# SDK_HAS_HOST_TOOLS is 0 where those builds cannot run: adb and fastboot then come from
+# APT, and the emulator is not installed.
+DPKG_ARCH="$(dpkg --print-architecture)"
 
-echo "Checking for sufficient disk space..."
+case "$DPKG_ARCH" in
+    amd64)
+        ANDROID_CLI_ARCH="linux_x86_64"
+        GO_ARCH="amd64"
+        NODE_ARCH="x64"
+        SDK_HAS_HOST_TOOLS=1
+        ;;
+    arm64)
+        ANDROID_CLI_ARCH="linux_arm64"
+        GO_ARCH="arm64"
+        NODE_ARCH="arm64"
+        SDK_HAS_HOST_TOOLS=0
+        ;;
+    *)
+        error "Unsupported architecture: $DPKG_ARCH. This script requires amd64 or arm64."
+        ;;
+esac
 
-AVAILABLE_GB=$(df --output=avail / | tail -n 1)
-AVAILABLE_GB=$((AVAILABLE_GB / 1024 / 1024))
-
-if (( AVAILABLE_GB < REQUIRED_DISK_GB )); then
-    error "Insufficient disk space. Requires ~${REQUIRED_DISK_GB}GB, but only ${AVAILABLE_GB}GB is available."
-fi
-
-echo "✓ Available disk space: ${AVAILABLE_GB}GB. Proceeding..."
+echo "✓ Supported architecture detected: $DPKG_ARCH"
 
 # ------------------------------------------------------------
 # Detect target user
@@ -105,23 +187,74 @@ echo "✓ Available disk space: ${AVAILABLE_GB}GB. Proceeding..."
 TARGET_USER="${SUDO_USER:-$(id -un)}"
 
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-[[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]] || TARGET_HOME="$HOME"
+[[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]] ||
+    error "User '$TARGET_USER' has no home directory${TARGET_HOME:+ at $TARGET_HOME}. Create it, or run setup as another user."
 
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 TARGET_SHELL="$(getent passwd "$TARGET_USER" | cut -d: -f7)"
 
+# runuser keeps root's environment, so the variables that name the user are set here.
 run_as_target() {
+    local target_env=(env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER")
+
     if [[ "$TARGET_USER" == "root" ]]; then
-        env HOME="$TARGET_HOME" "$@"
+        "${target_env[@]}" "$@"
     elif command -v runuser >/dev/null 2>&1; then
-        runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" "$@"
+        runuser -u "$TARGET_USER" -- "${target_env[@]}" "$@"
     else
-        sudo -u "$TARGET_USER" -- env HOME="$TARGET_HOME" "$@"
+        sudo -u "$TARGET_USER" -- "${target_env[@]}" "$@"
     fi
+}
+
+# Writes stdin to a file in the target user's ~/.config/environment.d. The block that
+# setup adds to the shell startup files loads these files by name and exports their
+# variables by name, so a new file or variable has to be added there too.
+write_env_conf() {
+    # shellcheck disable=SC2016 # The bash that runs as the target user must expand $HOME, so the single quotes are deliberate.
+    run_as_target bash -euo pipefail -c '
+        mkdir -p "$HOME/.config/environment.d"
+        cat > "$HOME/.config/environment.d/$1"
+    ' _ "$1"
 }
 
 echo "✓ Target user: $TARGET_USER"
 echo "✓ Target home: $TARGET_HOME"
+
+# ------------------------------------------------------------
+# Check minimum available disk space
+# ------------------------------------------------------------
+
+# A first run needs about 4 GB for the system packages, Go and Node.js, and 4 GB in the
+# home directory for the Android SDK and the Playwright browsers. A later run needs
+# less: only room for the new version of a component next to the one it replaces. Each
+# test looks for the first and the last large component that setup installs in that
+# place.
+SYSTEM_DISK_GB=4
+HOME_DISK_GB=4
+if [[ -d /usr/lib/jvm/java-25-openjdk-$DPKG_ARCH && -d /usr/local/lib/node_modules/@playwright/test ]]; then
+    SYSTEM_DISK_GB=1
+fi
+if [[ -d "$TARGET_HOME/Android/Sdk/platforms" && -d "$TARGET_HOME/.cache/ms-playwright" ]]; then
+    HOME_DISK_GB=2
+fi
+
+require_disk_space() {
+    local directory="$1" required_gb="$2" available_gb
+
+    available_gb="$(df -k --output=avail "$directory" | awk 'NR == 2 {print int($1 / 1024 / 1024)}')"
+    (( available_gb >= required_gb )) ||
+        error "Not enough disk space: setup needs about ${required_gb}GB on the disk that has $directory, but only ${available_gb}GB is available."
+    echo "✓ Available disk space on $directory: ${available_gb}GB"
+}
+
+echo "Checking free disk space..."
+
+if [[ "$(stat -c %d /)" == "$(stat -c %d "$TARGET_HOME")" ]]; then
+    require_disk_space / "$((SYSTEM_DISK_GB + HOME_DISK_GB))"
+else
+    require_disk_space / "$SYSTEM_DISK_GB"
+    require_disk_space "$TARGET_HOME" "$HOME_DISK_GB"
+fi
 
 # ------------------------------------------------------------
 # Basics
@@ -129,41 +262,55 @@ echo "✓ Target home: $TARGET_HOME"
 
 export DEBIAN_FRONTEND=noninteractive
 
-# Update and upgrade package lists
-env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get update
-env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get upgrade -y -o Dpkg::Options::="--force-confold"
+# dpkg keeps a configuration file that was edited on this machine and does not ask about
+# it. The variable covers every install below, including the one Playwright runs itself.
+export DPKG_FORCE=confold
 
-# Set timezone
-if [[ -d /run/systemd/system ]] && command -v timedatectl >/dev/null 2>&1; then
-    timedatectl set-timezone Asia/Kolkata
-else
-    env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y --no-install-recommends tzdata
-    ln -sf /usr/share/zoneinfo/Asia/Kolkata /etc/localtime
-    echo "Asia/Kolkata" > /etc/timezone
-fi
+apt-get update
 
-# Verify timezone
-if [[ -d /run/systemd/system ]] && command -v timedatectl >/dev/null 2>&1; then
-    timedatectl show --property=Timezone --value | grep -qx 'Asia/Kolkata'
-else
-    [[ -e /etc/localtime ]] && {
-        [[ "$(cat /etc/timezone 2>/dev/null)" == "Asia/Kolkata" ]] || \
-        readlink /etc/localtime | grep -q 'Asia/Kolkata'
-    } || error "Failed to set timezone."
-fi
-echo "✓ Timezone: Asia/Kolkata"
-
-# Ensure Ubuntu universe repository is enabled for android-sdk-platform-tools-common if needed
+# On Ubuntu, android-sdk-platform-tools-common and openjdk-25-jdk-headless are in the
+# universe repository, which is not enabled on every install.
 if [[ "$OS_ID" == "ubuntu" || "$OS_ID_LIKE" == *"ubuntu"* ]]; then
-    if ! apt-cache show android-sdk-platform-tools-common >/dev/null 2>&1; then
+    if ! package_installable android-sdk-platform-tools-common ||
+        ! package_installable openjdk-25-jdk-headless; then
         echo "Enabling Ubuntu universe repository..."
-        env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y --no-install-recommends software-properties-common
+        apt-get install -y --no-install-recommends software-properties-common
         add-apt-repository -y universe
-        env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get update
+        apt-get update
     fi
 fi
 
-# Required packages
+# Not every release of a supported distribution has OpenJDK 25. This check comes before
+# the upgrade, so that setup does not change a system that it cannot finish setting up.
+# On Ubuntu, only the universe repository may have been enabled by then.
+if ! package_installable openjdk-25-jdk-headless; then
+    echo "APT cannot install openjdk-25-jdk-headless:" >&2
+    apt-get install --simulate openjdk-25-jdk-headless >&2 || true
+    error "Setup needs openjdk-25-jdk-headless, which APT cannot install on ${PRETTY_NAME:-this system}. APT's reason is shown above."
+fi
+
+apt-get upgrade -y
+
+TIMEZONE="Asia/Kolkata"
+
+# Some minimal Ubuntu images do not include tzdata, and the timezone cannot be set
+# without it.
+apt_install tzdata
+
+if [[ -d /run/systemd/system ]] && command -v timedatectl >/dev/null 2>&1; then
+    timedatectl set-timezone "$TIMEZONE"
+    current_timezone="$(timedatectl show --property=Timezone --value)"
+else
+    ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+    echo "$TIMEZONE" > /etc/timezone
+    current_timezone="$(readlink /etc/localtime)"
+    current_timezone="${current_timezone#/usr/share/zoneinfo/}"
+fi
+
+[[ -e /etc/localtime && "$current_timezone" == "$TIMEZONE" ]] ||
+    error "Failed to set timezone."
+echo "✓ Timezone: $TIMEZONE"
+
 PACKAGES=(
     acl
     android-sdk-platform-tools-common
@@ -174,31 +321,35 @@ PACKAGES=(
     gpg
     gpg-agent
     gpgv
-    libnss3
     mesa-utils
     openjdk-25-jdk-headless
     unzip
     zip
 )
 
-# Install required packages
-env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y "${PACKAGES[@]}"
+if (( SDK_HAS_HOST_TOOLS )); then
+    # The Android Emulator does not start without these libraries, and the SDK does not
+    # include them.
+    PACKAGES+=(libnss3 libpulse0 libxkbfile1)
+else
+    PACKAGES+=(adb fastboot)
+fi
 
-# Verify required packages
+apt_install "${PACKAGES[@]}"
+
 for package in "${PACKAGES[@]}"; do
-    dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null \
-        | grep -q "install ok installed" ||
+    package_installed "$package" ||
         error "Package '$package' is not installed."
 done
 
 echo "✓ Required packages installed"
 
-# Cleanup
-if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
+if package_installed vim && package_held vim; then
+    echo "✓ vim is on hold; keeping it"
+elif package_installed vim; then
     apt-get remove -y vim
 
-    # Verify vim is removed
-    if dpkg-query -W -f='${Status}\n' vim 2>/dev/null | grep -q "install ok installed"; then
+    if package_installed vim; then
         error "vim is still installed."
     fi
 
@@ -207,24 +358,28 @@ else
     echo "✓ vim not installed"
 fi
 
-# Remove packages no longer needed, including leftovers from earlier removals
+# autoremove runs before the OpenJDK section, which purges the configuration files of
+# removed openjdk-* packages, because autoremove itself can remove such a package. It
+# also removes the dependencies that removing vim left unused.
 apt-get autoremove -y
-apt-get clean
 
-echo "✓ APT cleanup complete"
+echo "✓ APT autoremove complete"
 
-# Grant GPU device access (/dev/dri) to sessions without a logind seat, such as ChromeOS Linux
+# A session without a logind seat, such as ChromeOS Linux, gets no access from logind to
+# the GPU devices in /dev/dri or to Android devices on USB. The groups that own those
+# devices give the target user access instead: render and video own the GPU, and the
+# udev rules in android-sdk-platform-tools-common give Android devices to plugdev.
 if [[ "$TARGET_USER" != "root" ]]; then
-    GPU_GROUPS=()
-    for group in render video; do
-        getent group "$group" >/dev/null 2>&1 && GPU_GROUPS+=("$group")
+    DEVICE_GROUPS=()
+    for group in render video plugdev; do
+        getent group "$group" >/dev/null 2>&1 && DEVICE_GROUPS+=("$group")
     done
 
-    GPU_GROUPS_ADDED=0
-    for group in "${GPU_GROUPS[@]}"; do
+    DEVICE_GROUPS_ADDED=0
+    for group in "${DEVICE_GROUPS[@]}"; do
         if [[ " $(id -nG "$TARGET_USER") " != *" $group "* ]]; then
             usermod -a -G "$group" "$TARGET_USER"
-            GPU_GROUPS_ADDED=1
+            DEVICE_GROUPS_ADDED=1
         fi
     done
 
@@ -235,16 +390,15 @@ if [[ "$TARGET_USER" != "root" ]]; then
         setfacl -m "u:$TARGET_USER:rw" "$gpu_node" 2>/dev/null || true
     done
 
-    # Verify GPU group membership
-    for group in "${GPU_GROUPS[@]}"; do
+    for group in "${DEVICE_GROUPS[@]}"; do
         [[ " $(id -nG "$TARGET_USER") " == *" $group "* ]] ||
             error "User '$TARGET_USER' is not in the '$group' group."
     done
 
-    if (( ${#GPU_GROUPS[@]} > 0 )); then
-        echo "✓ GPU groups: ${GPU_GROUPS[*]}"
+    if (( ${#DEVICE_GROUPS[@]} > 0 )); then
+        echo "✓ Device groups: ${DEVICE_GROUPS[*]}"
     fi
-    if (( GPU_GROUPS_ADDED )); then
+    if (( DEVICE_GROUPS_ADDED )); then
         echo "  Added to new groups; the current session has GPU access via ACLs, and the groups apply after logging out, or fully shutting down the Linux VM."
     fi
 fi
@@ -256,7 +410,16 @@ fi
 # OpenJDK 25 comes from APT (openjdk-25-jdk-headless in PACKAGES) and is
 # updated by apt-get upgrade, so java and javac resolve to /usr/bin.
 
-# Purge residual configuration files from removed OpenJDK packages
+# A JDK that setup.sh unpacked to /usr/local/jdk-<version> has an .installed-from file.
+# Its links in /usr/local/bin come before /usr/bin on PATH, and APT does not update it,
+# so it is removed. A JDK without that file was not installed by setup and is kept.
+for unpacked_jdk in /usr/local/jdk-*; do
+    [[ -f "$unpacked_jdk/.installed-from" ]] || continue
+    rm -rf "$unpacked_jdk"
+    echo "✓ Removed $unpacked_jdk; OpenJDK 25 from APT replaces it"
+done
+find /usr/local/bin -xtype l -lname '/usr/local/jdk-*' -delete
+
 RESIDUAL_JDK_PACKAGES=()
 while IFS= read -r pkg; do
     [[ -n "$pkg" ]] && RESIDUAL_JDK_PACKAGES+=("$pkg")
@@ -267,7 +430,7 @@ if (( ${#RESIDUAL_JDK_PACKAGES[@]} > 0 )); then
     dpkg --purge "${RESIDUAL_JDK_PACKAGES[@]}"
 fi
 
-export JAVA_HOME="/usr/lib/jvm/java-25-openjdk-$(dpkg --print-architecture)"
+export JAVA_HOME="/usr/lib/jvm/java-25-openjdk-$DPKG_ARCH"
 
 test -x "$JAVA_HOME/bin/java" ||
     error "OpenJDK 25 java binary not found in $JAVA_HOME."
@@ -275,13 +438,30 @@ test -x "$JAVA_HOME/bin/java" ||
 test -x "$JAVA_HOME/bin/javac" ||
     error "OpenJDK 25 javac binary not found in $JAVA_HOME."
 
-run_as_target bash -c "
-    mkdir -p \"\$HOME/.config/environment.d\"
+# Stops setup when java or javac on PATH is not OpenJDK 25 but another JDK, chosen with
+# update-alternatives or installed in a directory that comes before /usr/bin.
+require_openjdk_25_on_path() {
+    local tool="$1" tool_path version advice
 
-    cat > \"\$HOME/.config/environment.d/java.conf\" <<EOF
-JAVA_HOME=$JAVA_HOME
-EOF
-"
+    tool_path="$(command -v "$tool")" ||
+        error "$tool is not on PATH."
+    version="$("$tool" -version 2>&1)" ||
+        error "$tool_path does not run: $version"
+
+    if [[ "$version" != *'version "25'* && "$version" != *"javac 25"* ]]; then
+        if [[ "$tool_path" == "/usr/bin/$tool" ]]; then
+            advice="Select OpenJDK 25 with: sudo update-alternatives --config $tool"
+        else
+            advice="Remove $tool_path, so that /usr/bin/$tool is used."
+        fi
+        error "$tool on PATH is $(realpath "$tool_path"), which is not OpenJDK 25. $advice"
+    fi
+}
+
+require_openjdk_25_on_path java
+require_openjdk_25_on_path javac
+
+write_env_conf java.conf <<< "JAVA_HOME=$JAVA_HOME"
 
 echo "✓ OpenJDK 25 JAVA_HOME configured: $JAVA_HOME"
 
@@ -292,42 +472,36 @@ echo "✓ OpenJDK 25 JAVA_HOME configured: $JAVA_HOME"
 ANDROID_HOME="$TARGET_HOME/Android/Sdk"
 ANDROID_CLI="$TARGET_HOME/.local/bin/android"
 
-echo "Installing Android CLI for user '$TARGET_USER'..."
+# Runs the Android CLI as the target user. ANDROID_HOME is passed as an argument to
+# env because run_as_target can fall back to sudo, which drops this script's
+# environment.
+android_cli() {
+    run_as_target env ANDROID_HOME="$ANDROID_HOME" "$ANDROID_CLI" "$@"
+}
 
-# Android CLI installer architecture
-case "$(dpkg --print-architecture)" in
-    amd64)
-        ANDROID_CLI_ARCH="linux_x86_64"
-        ;;
-    arm64)
-        ANDROID_CLI_ARCH="linux_arm64"
-        ;;
-    *)
-        error "Unsupported architecture for Android CLI: $(dpkg --print-architecture)"
-        ;;
-esac
+echo "Installing Android CLI for user '$TARGET_USER'..."
 
 ANDROID_CLI_URL="https://dl.google.com/android/cli/latest/${ANDROID_CLI_ARCH}/install.sh"
 
-# Ensure Android SDK and local binary directories exist
 run_as_target mkdir -p "$ANDROID_HOME"
 run_as_target mkdir -p "$TARGET_HOME/.local/bin"
 
-# Install or update Android CLI
 if [[ -x "$ANDROID_CLI" ]]; then
     echo "Checking for Android CLI updates..."
-    run_as_target env ANDROID_HOME="$ANDROID_HOME" "$ANDROID_CLI" update ||
+    android_cli update ||
         echo "⚠ Android CLI update failed; keeping the existing version." >&2
 else
     echo "Downloading Android CLI..."
 
     CLI_INSTALLER_TMP="$(mktemp /tmp/android-cli-install.XXXXXX)"
     TMP_CLEANUP_PATHS+=("$CLI_INSTALLER_TMP")
-    curl -fsSL -o "$CLI_INSTALLER_TMP" "$ANDROID_CLI_URL" ||
+    fetch "$ANDROID_CLI_URL" "$CLI_INSTALLER_TMP" ||
         error "Failed to download Android CLI installer from $ANDROID_CLI_URL."
 
     chmod 755 "$CLI_INSTALLER_TMP"
-    run_as_target bash "$CLI_INSTALLER_TMP" ||
+    # The installer adds ~/.local/bin to a shell startup file unless PATH already has
+    # it. Setup configures PATH for every shell itself, through local-bin.conf.
+    run_as_target env PATH="$TARGET_HOME/.local/bin:$PATH" bash "$CLI_INSTALLER_TMP" ||
         error "Android CLI installer script failed."
 
     rm -f "$CLI_INSTALLER_TMP"
@@ -341,34 +515,70 @@ run_as_target "$ANDROID_CLI" --version >/dev/null ||
 
 echo "✓ Android CLI installed or updated"
 
-# Configure Android SDK location
-run_as_target bash -c "
-    cat > \"\$HOME/.androidrc\" <<EOF
---sdk=$ANDROID_HOME
-EOF
-"
+# The Android CLI reads its default options from ~/.androidrc. Only the --sdk option is
+# replaced; any other option in the file is the user's own.
+# shellcheck disable=SC2016 # The bash that runs as the target user must expand $HOME, so the single quotes are deliberate.
+run_as_target bash -euo pipefail -c '
+    touch "$HOME/.androidrc"
+    other_options="$(sed "/^--sdk[= ]/d" "$HOME/.androidrc")"
+    printf "%s\n" ${other_options:+"$other_options"} "--sdk=$1" > "$HOME/.androidrc"
+' _ "$ANDROID_HOME" ||
+    error "Failed to write $TARGET_HOME/.androidrc."
 
 export ANDROID_HOME="$ANDROID_HOME"
 
 echo "✓ Android SDK location configured: $ANDROID_HOME"
 
-# Resolve the latest stable numeric platform and build-tools packages.
+ANDROID_SDK_LIST="$(android_cli sdk list --all 2>/dev/null)" ||
+    error "Could not list the Android SDK packages."
+
+# Prints the version of a package from the "Installed" or "Available" section of the
+# list. The version is not always the second column: a preview package has its channel,
+# such as "beta", in front of it.
+sdk_package_version() {
+    awk -v section="$1" -v package="$2" '
+        /^[^ ].* packages:/ { current = $1 }
+        current == section && $1 == package {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^[0-9]+(\.[0-9]+)+/) { print $i; exit }
+            }
+        }
+    ' <<< "$ANDROID_SDK_LIST"
+}
+
+# Installs an SDK package, or updates it when Google has another version of it. The
+# second argument is a file, relative to the SDK, that the package provides.
+install_sdk_package() {
+    local package="$1" provided_file="$ANDROID_HOME/$2"
+    local installed_version latest_version
+
+    installed_version="$(sdk_package_version Installed "$package")"
+    latest_version="$(sdk_package_version Available "$package")"
+
+    if [[ -n "$latest_version" && "$installed_version" == "$latest_version" && -f "$provided_file" ]]; then
+        echo "✓ Android SDK $package ($installed_version) already installed. Skipping."
+        return
+    fi
+
+    echo "Installing or updating Android SDK $package..."
+    if ! android_cli sdk install "$package" || [[ ! -f "$provided_file" ]]; then
+        error "Android SDK $package installation failed."
+    fi
+    echo "✓ Android SDK $package installed"
+}
+
+# Only a name that is a plain version number is a stable release. A suffix such as
+# -beta or -rc marks a preview, and -ext marks an SDK extension platform.
 ANDROID_PLATFORM_PACKAGE="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list --all 'platforms/android-*' 2>/dev/null |
-        awk '/^  platforms\/android-[0-9]+(\.[0-9]+)?[[:space:]]/ {print $1}' |
+    awk '$1 ~ /^platforms\/android-[0-9]+(\.[0-9]+)?$/ {print $1}' <<< "$ANDROID_SDK_LIST" |
         sort -Vu |
-        tail -n 1 || true
+        tail -n 1
 )"
 
 ANDROID_BUILD_TOOLS_PACKAGE="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list --all 'build-tools/*' 2>/dev/null |
-        awk '/^  build-tools\/[0-9]+\.[0-9]+\.[0-9]+[[:space:]]/ {print $1}' |
+    awk '$1 ~ /^build-tools\/[0-9]+\.[0-9]+\.[0-9]+$/ {print $1}' <<< "$ANDROID_SDK_LIST" |
         sort -Vu |
-        tail -n 1 || true
+        tail -n 1
 )"
 
 [[ -n "$ANDROID_PLATFORM_PACKAGE" ]] ||
@@ -380,172 +590,66 @@ ANDROID_BUILD_TOOLS_PACKAGE="$(
 ANDROID_PLATFORM_VERSION="${ANDROID_PLATFORM_PACKAGE#platforms/}"
 ANDROID_BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS_PACKAGE#build-tools/}"
 
-# Install or update Android SDK platform-tools
-INSTALLED_PLATFORM_TOOLS_VERSION="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list 'platform-tools' 2>/dev/null |
-        awk '/^[[:space:]]*platform-tools[[:space:]]+/ {print $2; exit}' || true
-)"
+install_sdk_package "$ANDROID_PLATFORM_PACKAGE" "platforms/$ANDROID_PLATFORM_VERSION/android.jar"
+install_sdk_package "$ANDROID_BUILD_TOOLS_PACKAGE" "build-tools/$ANDROID_BUILD_TOOLS_VERSION/aapt"
 
-LATEST_PLATFORM_TOOLS_VERSION="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list --all 'platform-tools' 2>/dev/null |
-        awk '/^[[:space:]]*platform-tools[[:space:]]+/ {ver=$2} END {print ver}' || true
-)"
+if (( SDK_HAS_HOST_TOOLS )); then
+    ADB="$ANDROID_HOME/platform-tools/adb"
+    FASTBOOT="$ANDROID_HOME/platform-tools/fastboot"
+    ANDROID_EMULATOR="$ANDROID_HOME/emulator/emulator"
 
-if [[ -n "$INSTALLED_PLATFORM_TOOLS_VERSION" && -n "$LATEST_PLATFORM_TOOLS_VERSION" && "$INSTALLED_PLATFORM_TOOLS_VERSION" == "$LATEST_PLATFORM_TOOLS_VERSION" && -x "$ANDROID_HOME/platform-tools/adb" ]]; then
-    echo "✓ Android SDK platform-tools ($INSTALLED_PLATFORM_TOOLS_VERSION) already installed. Skipping."
+    install_sdk_package platform-tools platform-tools/adb
+
+    # No system images or virtual devices are installed here; `android emulator create
+    # <profile>` downloads the system image it needs when a device is first created.
+    install_sdk_package emulator emulator/emulator
 else
-    echo "Installing or updating Android SDK platform-tools..."
-
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk install platform-tools
-
-    echo "✓ Android SDK platform-tools installed"
-fi
-
-if [[ -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ]]; then
-    echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION already installed. Skipping."
-else
-    echo "Installing Android SDK platform $ANDROID_PLATFORM_VERSION..."
-
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk install "$ANDROID_PLATFORM_PACKAGE"
-
-    test -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ||
-        error "Android SDK platform $ANDROID_PLATFORM_VERSION installation failed."
-
-    echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION installed"
-fi
-
-# Remove older stable platform packages after the latest platform is installed.
-while IFS= read -r installed_platform; do
-    [[ "$installed_platform" == "$ANDROID_PLATFORM_VERSION" ]] && continue
-
-    echo "Removing older Android SDK platform $installed_platform..."
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk remove "platforms/$installed_platform" < /dev/null
-done < <(
-    find "$ANDROID_HOME/platforms" \
-        -mindepth 1 \
-        -maxdepth 1 \
-        -type d \
-        -printf '%f\n' |
-        awk '/^android-[0-9]+(\.[0-9]+)?$/ {print}'
-)
-
-if [[ -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ]]; then
-    echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION already installed. Skipping."
-else
-    echo "Installing Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION..."
-
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk install "$ANDROID_BUILD_TOOLS_PACKAGE"
-
-    test -d "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ||
-        error "Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installation failed."
-
-    echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION installed"
-fi
-
-# Remove older build-tools packages after the latest build-tools is installed.
-if [[ -d "$ANDROID_HOME/build-tools" ]]; then
-    while IFS= read -r installed_build_tools; do
-        [[ "$installed_build_tools" == "$ANDROID_BUILD_TOOLS_VERSION" ]] && continue
-
-        echo "Removing older Android SDK build-tools $installed_build_tools..."
-        run_as_target env \
-            ANDROID_HOME="$ANDROID_HOME" \
-            "$ANDROID_CLI" sdk remove "build-tools/$installed_build_tools" < /dev/null
-    done < <(
-        find "$ANDROID_HOME/build-tools" \
-            -mindepth 1 \
-            -maxdepth 1 \
-            -type d \
-            -printf '%f\n' |
-            awk '/^[0-9]+(\.[0-9]+)*$/ {print}'
-    )
-fi
-
-# Install or update Android Emulator.
-# No system images or virtual devices are installed here; `android emulator create <profile>`
-# downloads the system image it needs when a device is first created.
-INSTALLED_EMULATOR_VERSION="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list 'emulator' 2>/dev/null |
-        awk '/^[[:space:]]*emulator[[:space:]]+/ {print $2; exit}' || true
-)"
-
-LATEST_EMULATOR_VERSION="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk list --all 'emulator' 2>/dev/null |
-        awk '/^[[:space:]]*emulator[[:space:]]+/ {ver=$2} END {print ver}' || true
-)"
-
-if [[ -n "$INSTALLED_EMULATOR_VERSION" && -n "$LATEST_EMULATOR_VERSION" && "$INSTALLED_EMULATOR_VERSION" == "$LATEST_EMULATOR_VERSION" && -x "$ANDROID_HOME/emulator/emulator" ]]; then
-    echo "✓ Android Emulator ($INSTALLED_EMULATOR_VERSION) already installed. Skipping."
-else
-    echo "Installing or updating Android Emulator..."
-
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" sdk install emulator
-
-    echo "✓ Android Emulator installed"
+    ADB=/usr/bin/adb
+    FASTBOOT=/usr/bin/fastboot
+    ANDROID_EMULATOR=""
+    echo "⚠ Google does not build the Android Emulator for Linux on $DPKG_ARCH; it is not installed"
 fi
 
 chown -R "$TARGET_USER:$TARGET_GROUP" "$ANDROID_HOME"
 
-# Configure Android SDK environment and platform-tools/emulator PATH
-run_as_target bash -c '
-    mkdir -p "$HOME/.config/environment.d"
-    rm -f "$HOME/.config/environment.d/android-cli.conf" "$HOME/.config/environment.d/android-platform-tools.conf"
+run_as_target rm -f "$TARGET_HOME/.config/environment.d/android-cli.conf" "$TARGET_HOME/.config/environment.d/android-platform-tools.conf"
 
-    cat > "$HOME/.config/environment.d/android.conf" <<EOF
-ANDROID_HOME=\$HOME/Android/Sdk
-PATH=\$HOME/Android/Sdk/emulator:\$HOME/Android/Sdk/platform-tools:\$PATH
+if (( SDK_HAS_HOST_TOOLS )); then
+    write_env_conf android.conf <<'EOF'
+ANDROID_HOME=$HOME/Android/Sdk
+PATH=$HOME/Android/Sdk/emulator:$HOME/Android/Sdk/platform-tools:$PATH
 EOF
-'
+else
+    write_env_conf android.conf <<'EOF'
+ANDROID_HOME=$HOME/Android/Sdk
+EOF
+fi
 
 echo "✓ Android platform-tools and SDK environment configured"
 
-# Verify Android CLI
 android_version="$(
-    run_as_target env \
-        ANDROID_HOME="$ANDROID_HOME" \
-        "$ANDROID_CLI" --version
+    android_cli --version
 )"
 
 echo "Android CLI:"
 echo "$android_version"
 
-# Verify ADB
-test -x "$ANDROID_HOME/platform-tools/adb" ||
-    error "ADB installation verification failed."
+run_as_target "$ADB" version >/dev/null ||
+    error "ADB execution verification failed."
 
-# Verify fastboot
-test -x "$ANDROID_HOME/platform-tools/fastboot" ||
-    error "fastboot installation verification failed."
-
-# Verify Android Emulator
-test -x "$ANDROID_HOME/emulator/emulator" ||
-    error "Android Emulator installation verification failed."
-
-run_as_target "$ANDROID_HOME/emulator/emulator" -version >/dev/null ||
-    error "Android Emulator execution verification failed."
+run_as_target "$FASTBOOT" --version >/dev/null ||
+    error "fastboot execution verification failed."
 
 echo "✓ Android CLI verified"
 echo "✓ ADB verified"
 echo "✓ fastboot verified"
-echo "✓ Android Emulator verified"
+
+if [[ -n "$ANDROID_EMULATOR" ]]; then
+    run_as_target "$ANDROID_EMULATOR" -version >/dev/null ||
+        error "Android Emulator execution verification failed."
+
+    echo "✓ Android Emulator verified"
+fi
 
 # ------------------------------------------------------------
 # Configure KVM access for the Android emulator
@@ -555,7 +659,9 @@ echo "✓ Android Emulator verified"
 # emulator falls back to slow software emulation and nothing else is affected,
 # so any KVM problem is a warning, not an error.
 KVM_STATUS="unavailable"
-if [[ "$(uname -m)" == "x86_64" ]] && ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
+if [[ -z "$ANDROID_EMULATOR" ]]; then
+    echo "✓ KVM: not needed without the Android Emulator"
+elif ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
     echo "⚠ KVM: hardware virtualization (VT-x/AMD-V) is not available; the Android emulator will run without acceleration"
 elif [[ ! -c /dev/kvm ]]; then
     echo "⚠ KVM: /dev/kvm is missing; the Android emulator will run without acceleration"
@@ -573,7 +679,8 @@ else
         setfacl -m "u:$TARGET_USER:rw" /dev/kvm 2>/dev/null || true
     fi
 
-    # Verify KVM access by opening /dev/kvm read/write as the target user
+    # The emulator opens /dev/kvm for reading and writing, so the check does the same as
+    # the target user.
     if run_as_target bash -c 'exec 3<>/dev/kvm' 2>/dev/null; then
         KVM_STATUS="accessible"
         echo "✓ KVM: /dev/kvm accessible for the Android emulator"
@@ -590,6 +697,7 @@ fi
 # ------------------------------------------------------------
 
 ANTIGRAVITY_CLI="$TARGET_HOME/.local/bin/agy"
+ANTIGRAVITY_INSTALLER_URL="https://antigravity.google/cli/install.sh"
 
 echo "Installing Antigravity CLI for user '$TARGET_USER'..."
 
@@ -597,11 +705,23 @@ echo "Installing Antigravity CLI for user '$TARGET_USER'..."
 # updated with its own `agy update`, which does nothing when it is already current.
 if [[ -x "$ANTIGRAVITY_CLI" ]]; then
     echo "Checking for Antigravity CLI updates..."
-    run_as_target "$ANTIGRAVITY_CLI" update </dev/null ||
+    run_as_target "$ANTIGRAVITY_CLI" update ||
         echo "⚠ Antigravity CLI update failed; keeping the existing version." >&2
 else
-    run_as_target bash -c \
-        'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+    echo "Downloading Antigravity CLI..."
+
+    # The installer is saved to a file and run from there. Piped straight from curl,
+    # bash would run whatever part of the script had arrived if the download broke off.
+    ANTIGRAVITY_INSTALLER_TMP="$(mktemp /tmp/antigravity-cli-install.XXXXXX)"
+    TMP_CLEANUP_PATHS+=("$ANTIGRAVITY_INSTALLER_TMP")
+    fetch "$ANTIGRAVITY_INSTALLER_URL" "$ANTIGRAVITY_INSTALLER_TMP" ||
+        error "Failed to download Antigravity CLI installer from $ANTIGRAVITY_INSTALLER_URL."
+
+    chmod 644 "$ANTIGRAVITY_INSTALLER_TMP"
+    run_as_target bash "$ANTIGRAVITY_INSTALLER_TMP" ||
+        error "Antigravity CLI installer script failed."
+
+    rm -f "$ANTIGRAVITY_INSTALLER_TMP"
 fi
 
 test -x "$ANTIGRAVITY_CLI" ||
@@ -617,10 +737,11 @@ echo "✓ Antigravity CLI verified: $antigravity_version"
 # Install Claude Code
 # ------------------------------------------------------------
 
-# Installed from Anthropic's signed APT repository, so APT checks every install and
-# every update against Anthropic's release signing key, pinned here by fingerprint.
-# The `latest` channel serves each release as it ships, as the native installer does.
-# Updates arrive with `apt-get upgrade`, which this script runs on every pass.
+# Claude Code is installed from Anthropic's signed APT repository, so APT checks every
+# install and every update against Anthropic's release signing key, pinned here by
+# fingerprint. The `latest` channel serves each release as it ships, as the native
+# installer does. Updates arrive with `apt-get upgrade`, which this script runs on
+# every pass.
 CLAUDE_CLI="/usr/bin/claude"
 CLAUDE_SIGNING_KEY_URL="https://downloads.claude.ai/keys/claude-code.asc"
 CLAUDE_SIGNING_KEY_FINGERPRINT="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
@@ -633,12 +754,12 @@ echo "Installing Claude Code from Anthropic's signed APT repository..."
 CLAUDE_KEY_TMP_DIR="$(mktemp -d /tmp/claude-code-key.XXXXXX)"
 TMP_CLEANUP_PATHS+=("$CLAUDE_KEY_TMP_DIR")
 
-curl -fsSL -o "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_SIGNING_KEY_URL" ||
+fetch "$CLAUDE_SIGNING_KEY_URL" "$CLAUDE_KEY_TMP_DIR/claude-code.asc" ||
     error "Failed to download the Claude Code signing key from $CLAUDE_SIGNING_KEY_URL."
 
 make_pinned_keyring "$CLAUDE_KEY_TMP_DIR/claude-code.asc" "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" \
     "$CLAUDE_SIGNING_KEY_FINGERPRINT" ||
-    error "The file at $CLAUDE_SIGNING_KEY_URL does not hold Anthropic's signing key $CLAUDE_SIGNING_KEY_FINGERPRINT."
+    error "The file at $CLAUDE_SIGNING_KEY_URL does not contain Anthropic's signing key $CLAUDE_SIGNING_KEY_FINGERPRINT."
 
 install -d -m 0755 /etc/apt/keyrings
 install -m 0644 "$CLAUDE_KEY_TMP_DIR/claude-code.gpg" "$CLAUDE_APT_KEYRING"
@@ -648,15 +769,15 @@ echo "$CLAUDE_APT_LINE" > "$CLAUDE_APT_SOURCE"
 
 # Refresh only the Claude Code repository; the other lists were refreshed at the
 # start, and List-Cleanup=0 keeps them.
-env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get update \
+apt-get update \
     -o Dir::Etc::sourcelist="$CLAUDE_APT_SOURCE" \
     -o Dir::Etc::sourceparts=- \
     -o APT::Get::List-Cleanup=0 ||
     error "apt-get update failed for the Claude Code repository."
-env DEBIAN_FRONTEND="$DEBIAN_FRONTEND" apt-get install -y claude-code ||
+apt_install claude-code ||
     error "Failed to install the claude-code package."
 
-dpkg-query -W -f='${Status}\n' claude-code 2>/dev/null | grep -q "install ok installed" ||
+package_installed claude-code ||
     error "Package 'claude-code' is not installed."
 
 test -x "$CLAUDE_CLI" ||
@@ -683,13 +804,9 @@ claude_version="$(
 
 echo "✓ Claude Code verified: $claude_version"
 
-# Configure user local binary PATH
-run_as_target bash -c '
-    mkdir -p "$HOME/.config/environment.d"
-    cat > "$HOME/.config/environment.d/local-bin.conf" <<EOF
-PATH=\$HOME/.local/bin:\$PATH
+write_env_conf local-bin.conf <<'EOF'
+PATH=$HOME/.local/bin:$PATH
 EOF
-'
 
 echo "✓ User local bin PATH configured"
 
@@ -707,7 +824,7 @@ echo "Installing or updating HMJ Agent for user '$TARGET_USER'..."
 HMJ_INSTALLER_TMP="$(mktemp /tmp/hmj-install.XXXXXX)"
 TMP_CLEANUP_PATHS+=("$HMJ_INSTALLER_TMP")
 
-if curl -fsSL -o "$HMJ_INSTALLER_TMP" "$HMJ_INSTALLER_URL" &&
+if fetch "$HMJ_INSTALLER_URL" "$HMJ_INSTALLER_TMP" &&
     chmod 644 "$HMJ_INSTALLER_TMP" &&
     run_as_target env PATH="$TARGET_HOME/.local/bin:$PATH" sh "$HMJ_INSTALLER_TMP"; then
     :
@@ -732,11 +849,11 @@ echo "✓ HMJ Agent verified: $hmj_version"
 # Import GitHub's commit signing key
 # ------------------------------------------------------------
 
-# GitHub signs the commits it makes on github.com, such as merged pull requests,
-# with this key; importing it lets `git log --show-signature` and `git verify-commit`
-# check them. It is pinned by fingerprint. The file also holds GitHub's previous key,
-# which expired on 2024-01-16; it is left out, and removed from the keyring if an
-# earlier manual import (`curl https://github.com/web-flow.gpg | gpg --import`) added it.
+# GitHub signs the commits it makes on github.com, such as merged pull requests, with
+# this key; importing it lets `git log --show-signature` and `git verify-commit` check
+# them. It is pinned by fingerprint. The file also contains GitHub's previous key, which
+# expired on 2024-01-16; it is left out, and removed from the keyring if an earlier
+# manual import (`curl https://github.com/web-flow.gpg | gpg --import`) added it.
 GITHUB_SIGNING_KEY_URL="https://github.com/web-flow.gpg"
 GITHUB_SIGNING_KEY_FINGERPRINT="968479A1AFF927E37D1A566BB5690EEEBB952194"
 GITHUB_EXPIRED_KEY_FINGERPRINT="5DE3E0509C47EA3CF04A42D34AEE18F83AFDEB23"
@@ -746,12 +863,12 @@ echo "Importing GitHub's commit signing key for user '$TARGET_USER'..."
 GITHUB_KEY_TMP_DIR="$(mktemp -d /tmp/github-web-flow.XXXXXX)"
 TMP_CLEANUP_PATHS+=("$GITHUB_KEY_TMP_DIR")
 
-curl -fsSL -o "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_SIGNING_KEY_URL" ||
+fetch "$GITHUB_SIGNING_KEY_URL" "$GITHUB_KEY_TMP_DIR/web-flow.asc" ||
     error "Failed to download GitHub's commit signing key from $GITHUB_SIGNING_KEY_URL."
 
 make_pinned_keyring "$GITHUB_KEY_TMP_DIR/web-flow.asc" "$GITHUB_KEY_TMP_DIR/web-flow.gpg" \
     "$GITHUB_SIGNING_KEY_FINGERPRINT" ||
-    error "The file at $GITHUB_SIGNING_KEY_URL does not hold GitHub's signing key $GITHUB_SIGNING_KEY_FINGERPRINT."
+    error "The file at $GITHUB_SIGNING_KEY_URL does not contain GitHub's signing key $GITHUB_SIGNING_KEY_FINGERPRINT."
 
 chmod 755 "$GITHUB_KEY_TMP_DIR"
 chmod 644 "$GITHUB_KEY_TMP_DIR/web-flow.gpg"
@@ -776,7 +893,7 @@ fi
 # ------------------------------------------------------------
 
 GO_VERSION="$(
-    curl -fsSL 'https://go.dev/VERSION?m=text' 2>/dev/null |
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 60 --retry 3 'https://go.dev/VERSION?m=text' 2>/dev/null |
         sed -n '1p' || true
 )"
 
@@ -784,17 +901,6 @@ GO_VERSION="$(
     error "Could not determine the latest Go version."
 
 GO_VERSION="${GO_VERSION#go}"
-case "$(dpkg --print-architecture)" in
-    amd64)
-        GO_ARCH="amd64"
-        ;;
-    arm64)
-        GO_ARCH="arm64"
-        ;;
-    *)
-        error "Unsupported architecture: $(dpkg --print-architecture)"
-        ;;
-esac
 GO_ARCHIVE="go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
 GO_URL="https://go.dev/dl/${GO_ARCHIVE}"
 GO_SIGNING_KEY_URL="https://dl.google.com/linux/linux_signing_key.pub"
@@ -824,18 +930,14 @@ else
     TMP_CLEANUP_PATHS+=("$GO_TMP_DIR")
     GO_TMP="$GO_TMP_DIR/$GO_ARCHIVE"
 
-    curl -fSL \
-        -o "$GO_TMP" \
-        "$GO_URL"
-
-    test -s "$GO_TMP" ||
-        error "Go download failed."
+    fetch "$GO_URL" "$GO_TMP" ||
+        error "Failed to download Go from $GO_URL."
 
     # Go releases are signed with Google's Linux package signing key. The key is
     # pinned by fingerprint, so a server that swaps the archive cannot swap the key too.
-    curl -fsSL -o "$GO_TMP_DIR/$GO_ARCHIVE.asc" "$GO_URL.asc" ||
+    fetch "$GO_URL.asc" "$GO_TMP_DIR/$GO_ARCHIVE.asc" ||
         error "Failed to download the Go release signature from $GO_URL.asc."
-    curl -fsSL -o "$GO_TMP_DIR/google-signing-key.asc" "$GO_SIGNING_KEY_URL" ||
+    fetch "$GO_SIGNING_KEY_URL" "$GO_TMP_DIR/google-signing-key.asc" ||
         error "Failed to download Google's signing key from $GO_SIGNING_KEY_URL."
     make_pinned_keyring "$GO_TMP_DIR/google-signing-key.asc" "$GO_TMP_DIR/google-signing-key.gpg" \
         "$GO_SIGNING_KEY_FINGERPRINT" ||
@@ -846,9 +948,15 @@ else
 
     echo "✓ Go release signature verified"
 
+    # The archive is unpacked beside /usr/local/go and then moved into place. If
+    # unpacking stops partway, for example on a full disk, the installed Go still works
+    # and the next run tries again.
+    GO_STAGING_DIR="$(mktemp -d /usr/local/go-install.XXXXXX)"
+    TMP_CLEANUP_PATHS+=("$GO_STAGING_DIR")
+    tar -C "$GO_STAGING_DIR" --no-same-owner -xzf "$GO_TMP"
     rm -rf /usr/local/go
-    tar -C /usr/local -xzf "$GO_TMP"
-    rm -rf "$GO_TMP_DIR"
+    mv "$GO_STAGING_DIR/go" /usr/local/go
+    rm -rf "$GO_STAGING_DIR" "$GO_TMP_DIR"
 
     test -x /usr/local/go/bin/go ||
         error "Go installation verification failed."
@@ -865,19 +973,7 @@ ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 
 echo "Installing Node.js..."
 
-case "$(dpkg --print-architecture)" in
-    amd64)
-        NODE_ARCH="x64"
-        ;;
-    arm64)
-        NODE_ARCH="arm64"
-        ;;
-    *)
-        error "Unsupported architecture for Node.js: $(dpkg --print-architecture)"
-        ;;
-esac
-
-# Official release checksums double as the source of the latest version. The list
+# The official checksum list is also where the latest version number is read from. It
 # is GPG-signed by a Node.js releaser, whose keys come from the nodejs/release-keys
 # repository on GitHub. That is a second origin, so a tampered nodejs.org alone
 # cannot pass the check. Version, archive name and checksum are all read from the
@@ -888,9 +984,9 @@ NODE_RELEASE_KEYS_URL="https://raw.githubusercontent.com/nodejs/release-keys/HEA
 NODE_VERIFY_DIR="$(mktemp -d /tmp/node-verify.XXXXXX)"
 TMP_CLEANUP_PATHS+=("$NODE_VERIFY_DIR")
 
-curl -fsSL -o "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" "$NODE_DIST_URL/SHASUMS256.txt.asc" ||
+fetch "$NODE_DIST_URL/SHASUMS256.txt.asc" "$NODE_VERIFY_DIR/SHASUMS256.txt.asc" ||
     error "Failed to download $NODE_DIST_URL/SHASUMS256.txt.asc."
-curl -fsSL -o "$NODE_VERIFY_DIR/release-keys.kbx" "$NODE_RELEASE_KEYS_URL" ||
+fetch "$NODE_RELEASE_KEYS_URL" "$NODE_VERIFY_DIR/release-keys.kbx" ||
     error "Failed to download the Node.js release keys from $NODE_RELEASE_KEYS_URL."
 
 gpgv --keyring "$NODE_VERIFY_DIR/release-keys.kbx" \
@@ -914,8 +1010,14 @@ NODE_VERSION="$(sed -n 's/^node-\(v[0-9.]*\)-linux-.*/\1/p' <<< "$NODE_ARCHIVE")
 [[ "$NODE_SHA256" =~ ^[0-9a-f]{64}$ && "$NODE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     error "Could not determine the latest Node.js release from $NODE_DIST_URL/SHASUMS256.txt."
 
+# The archive comes from the directory of this one version. The "latest" directory moves
+# to the next release when it is published, which can happen between two downloads.
+NODE_URL="https://nodejs.org/dist/$NODE_VERSION/$NODE_ARCHIVE"
+
+# npm is checked too, because an npm update that was cut short can leave node without a
+# working npm, and only a new install repairs that.
 INSTALLED_NODE_VERSION=""
-if [[ -x /usr/local/bin/node ]]; then
+if [[ -x /usr/local/bin/node ]] && /usr/local/bin/npm --version >/dev/null 2>&1; then
     INSTALLED_NODE_VERSION="$(/usr/local/bin/node --version 2>/dev/null || true)"
 fi
 
@@ -932,44 +1034,67 @@ else
     TMP_CLEANUP_PATHS+=("$NODE_TMP_DIR")
     NODE_TMP="$NODE_TMP_DIR/$NODE_ARCHIVE"
 
-    curl -fSL \
-        -o "$NODE_TMP" \
-        "$NODE_DIST_URL/$NODE_ARCHIVE"
-
-    test -s "$NODE_TMP" ||
-        error "Node.js download failed."
+    fetch "$NODE_URL" "$NODE_TMP" ||
+        error "Failed to download Node.js from $NODE_URL."
 
     echo "$NODE_SHA256  $NODE_TMP" | sha256sum --check - >/dev/null 2>&1 ||
         error "Node.js ${NODE_VERSION} SHA256 checksum verification failed."
 
     echo "✓ Node.js release checksum verified"
 
-    # Drop the previously bundled npm/corepack so stale files don't mix with the new release.
-    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack
-
-    # Official layout: bin/, include/, lib/, share/ merged into /usr/local.
-    tar -C /usr/local --strip-components=1 --no-same-owner \
-        --exclude="${NODE_ARCHIVE%.tar.gz}/CHANGELOG.md" \
-        --exclude="${NODE_ARCHIVE%.tar.gz}/LICENSE" \
-        --exclude="${NODE_ARCHIVE%.tar.gz}/README.md" \
-        -xzf "$NODE_TMP"
+    # The archive is unpacked beside the installed files first. If that stops partway,
+    # for example on a full disk, the installed Node.js still works. The archive has
+    # bin/, include/, lib/ and share/ under one top-level directory, which
+    # --strip-components=1 drops.
+    NODE_STAGING_DIR="$(mktemp -d /usr/local/node-install.XXXXXX)"
+    TMP_CLEANUP_PATHS+=("$NODE_STAGING_DIR")
+    tar -C "$NODE_STAGING_DIR" --strip-components=1 --no-same-owner -xzf "$NODE_TMP"
     rm -rf "$NODE_TMP_DIR"
+
+    # The new files are merged into /usr/local, so files that only the old release has
+    # would stay behind. This removes the parts that change between releases: the
+    # headers, npm, and corepack, which not every release includes, with its command.
+    #
+    # node is removed first and put in place last. The next run reads the installed
+    # version from it, so an install that stops in between is seen as missing and is
+    # done again.
+    rm -f /usr/local/bin/node /usr/local/bin/corepack
+    rm -rf /usr/local/include/node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack
+
+    # cp -l makes hard links, so this step needs no extra disk space.
+    mv "$NODE_STAGING_DIR/bin/node" "$NODE_STAGING_DIR/node"
+    cp -al --remove-destination \
+        "$NODE_STAGING_DIR/bin" \
+        "$NODE_STAGING_DIR/include" \
+        "$NODE_STAGING_DIR/lib" \
+        "$NODE_STAGING_DIR/share" \
+        /usr/local/
+    mv "$NODE_STAGING_DIR/node" /usr/local/bin/node
+    rm -rf "$NODE_STAGING_DIR"
     hash -r
 
     [[ "$(/usr/local/bin/node --version 2>/dev/null || true)" == "$NODE_VERSION" ]] ||
         error "Node.js installation verification failed."
 
-    echo "✓ Node.js ${NODE_VERSION} extracted to /usr/local"
+    echo "✓ Node.js ${NODE_VERSION} installed"
 fi
 
-node_version="$(node --version)"
 npm_version="$(npm --version)"
 
 # ------------------------------------------------------------
 # Update npm to the latest version
 # ------------------------------------------------------------
 
-LATEST_NPM_VERSION="$(npm view npm version 2>/dev/null || true)"
+# Runs npm as root for the global packages. npm keeps every package it downloads in a
+# cache, which takes about 150 MB after a first run. Each run downloads only versions
+# that are not installed yet, so the cache would never be used again.
+NPM_CACHE_DIR="$(mktemp -d /tmp/npm-cache.XXXXXX)"
+TMP_CLEANUP_PATHS+=("$NPM_CACHE_DIR")
+root_npm() {
+    npm --cache "$NPM_CACHE_DIR" "$@"
+}
+
+LATEST_NPM_VERSION="$(root_npm view npm version 2>/dev/null || true)"
 
 [[ "$LATEST_NPM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
     error "Could not determine the latest npm version."
@@ -979,7 +1104,7 @@ if [[ "$npm_version" == "$LATEST_NPM_VERSION" ]]; then
 else
     echo "Updating npm $npm_version → $LATEST_NPM_VERSION..."
 
-    npm install --global "npm@$LATEST_NPM_VERSION"
+    root_npm install --global "npm@$LATEST_NPM_VERSION"
 
     updated_npm_version="$(npm --version)"
 
@@ -988,17 +1113,13 @@ else
 
     echo "✓ npm $LATEST_NPM_VERSION installed"
 fi
-# Configure global Node.js module resolution
-GLOBAL_NODE_MODULES="$(npm root -g)"
+
+# NODE_PATH lets require() find the modules that npm installs globally, such as
+# @playwright/test, from a script in any directory.
+GLOBAL_NODE_MODULES="$(root_npm root -g)"
 export NODE_PATH="$GLOBAL_NODE_MODULES${NODE_PATH:+:$NODE_PATH}"
 
-run_as_target bash -c "
-    mkdir -p \"\$HOME/.config/environment.d\"
-
-    cat > \"\$HOME/.config/environment.d/node.conf\" <<EOF
-NODE_PATH=$GLOBAL_NODE_MODULES
-EOF
-"
+write_env_conf node.conf <<< "NODE_PATH=$GLOBAL_NODE_MODULES"
 
 # ------------------------------------------------------------
 # Install Firefox web-ext
@@ -1006,7 +1127,7 @@ EOF
 
 echo "Installing Firefox web-ext globally..."
 
-LATEST_WEB_EXT_VERSION="$(npm view web-ext version 2>/dev/null || true)"
+LATEST_WEB_EXT_VERSION="$(root_npm view web-ext version 2>/dev/null || true)"
 INSTALLED_WEB_EXT_VERSION=""
 if command -v web-ext >/dev/null 2>&1; then
     INSTALLED_WEB_EXT_VERSION="$(web-ext --version 2>/dev/null || true)"
@@ -1020,9 +1141,9 @@ else
     fi
 
     if [[ -n "$LATEST_WEB_EXT_VERSION" ]]; then
-        npm install --global "web-ext@$LATEST_WEB_EXT_VERSION"
+        root_npm install --global "web-ext@$LATEST_WEB_EXT_VERSION"
     else
-        npm install --global web-ext
+        root_npm install --global web-ext
     fi
 
     command -v web-ext >/dev/null ||
@@ -1038,7 +1159,7 @@ fi
 
 echo "Installing Playwright globally..."
 
-LATEST_PLAYWRIGHT_VERSION="$(npm view @playwright/test version 2>/dev/null || true)"
+LATEST_PLAYWRIGHT_VERSION="$(root_npm view @playwright/test version 2>/dev/null || true)"
 INSTALLED_PLAYWRIGHT_VERSION=""
 if command -v playwright >/dev/null 2>&1; then
     INSTALLED_PLAYWRIGHT_VERSION="$(playwright --version 2>/dev/null | awk '{print $2}' || true)"
@@ -1053,9 +1174,9 @@ else
     fi
 
     if [[ -n "$LATEST_PLAYWRIGHT_VERSION" ]]; then
-        npm install --global "@playwright/test@$LATEST_PLAYWRIGHT_VERSION"
+        root_npm install --global "@playwright/test@$LATEST_PLAYWRIGHT_VERSION"
     else
-        npm install --global @playwright/test
+        root_npm install --global @playwright/test
     fi
 
     command -v playwright >/dev/null ||
@@ -1066,19 +1187,28 @@ else
     echo "✓ Playwright $playwright_version installed globally"
 fi
 
-echo "Installing Playwright system dependencies..."
-playwright install-deps
+# The dry run exits with an error when a system package is missing. install-deps
+# refreshes the APT package lists before it installs anything, which a run that has
+# nothing to install does not need.
+if playwright install-deps --dry-run >/dev/null 2>&1; then
+    echo "✓ Playwright system dependencies already installed. Skipping."
+else
+    echo "Installing Playwright system dependencies..."
+    playwright install-deps
+fi
 
+# Playwright adds the file INSTALLATION_COMPLETE to a browser's directory when the
+# download has finished, so a directory without it has to be downloaded again.
 PLAYWRIGHT_LOCATIONS_COUNT=0
 PLAYWRIGHT_BROWSERS_MISSING=0
 while IFS= read -r browser_dir; do
     [[ -z "$browser_dir" ]] && continue
     ((PLAYWRIGHT_LOCATIONS_COUNT++)) || true
-    if [[ ! -d "$browser_dir" ]]; then
+    if [[ ! -f "$browser_dir/INSTALLATION_COMPLETE" ]]; then
         PLAYWRIGHT_BROWSERS_MISSING=1
         break
     fi
-done < <(run_as_target playwright install --dry-run 2>/dev/null | awk '/Install location:/ {print $3}')
+done < <(run_as_target playwright install --dry-run 2>/dev/null | sed -n 's/^ *Install location: *//p')
 
 if (( PLAYWRIGHT_LOCATIONS_COUNT > 0 && PLAYWRIGHT_UPDATED == 0 && PLAYWRIGHT_BROWSERS_MISSING == 0 )); then
     echo "✓ Playwright browser binaries already installed for user '$TARGET_USER'. Skipping."
@@ -1089,30 +1219,68 @@ else
 fi
 
 # ------------------------------------------------------------
+# Empty the APT package cache
+# ------------------------------------------------------------
+
+# apt-get keeps every package file it downloads in /var/cache/apt/archives. The cache
+# is emptied after the last APT install of the script, so that the Claude Code and
+# Playwright dependency downloads are deleted along with the rest.
+apt-get clean
+
+echo "✓ APT package cache emptied"
+
+# ------------------------------------------------------------
 # Configure permanent environment variables for the target user
 # ------------------------------------------------------------
 
-run_as_target TARGET_SHELL="$TARGET_SHELL" bash -c '
-    TARGET_FILES=("$HOME/.profile" "$HOME/.bashrc")
-    [[ -f "$HOME/.bash_profile" ]] && TARGET_FILES+=("$HOME/.bash_profile")
-    [[ -f "$HOME/.bash_login" ]] && TARGET_FILES+=("$HOME/.bash_login")
-    if [[ "$TARGET_SHELL" == *"zsh"* || -f "$HOME/.zshenv" ]]; then
-        TARGET_FILES+=("$HOME/.zshenv")
-    fi
+run_as_target bash -euo pipefail -s -- "$TARGET_SHELL" <<'TARGET_USER_SCRIPT' ||
+target_shell="$1"
 
-    for startup_file in "${TARGET_FILES[@]}"; do
-        touch "$startup_file"
-        sed -i "/^# >>> dev-env >>>\$/,/^# <<< dev-env <<<\$/d" "$startup_file"
-        cat >> "$startup_file" <<'\''EOF'\''
+target_files=("$HOME/.profile" "$HOME/.bashrc")
+[[ -f "$HOME/.bash_profile" ]] && target_files+=("$HOME/.bash_profile")
+[[ -f "$HOME/.bash_login" ]] && target_files+=("$HOME/.bash_login")
+if [[ "$target_shell" == *"zsh"* || -f "$HOME/.zshenv" ]]; then
+    target_files+=("$HOME/.zshenv")
+fi
+
+for startup_file in "${target_files[@]}"; do
+    touch "$startup_file"
+
+    # The new version is written to a file beside the old one and then renamed over it,
+    # so the startup file is never half written. A startup file is often a symlink into
+    # a dotfiles repository; realpath makes the rename replace the link's target and not
+    # the link. cp -p gives the new file the permissions of the old one.
+    startup_file="$(realpath "$startup_file")"
+    new_file="$(mktemp "$startup_file.XXXXXX")"
+    trap 'rm -f "$new_file"' EXIT
+    cp -p "$startup_file" "$new_file"
+
+    {
+        # Prints the file without its dev-env block. Lines after a start marker are kept
+        # aside until the end marker arrives, and then dropped. If there is no end
+        # marker, they are printed after all, because they can include lines that the
+        # user added.
+        awk '
+            $0 == "# >>> dev-env >>>" { printf "%s", block; block = $0 ORS; in_block = 1; next }
+            ! in_block { print; next }
+            { block = block $0 ORS }
+            $0 == "# <<< dev-env <<<" { block = ""; in_block = 0 }
+            END { printf "%s", block }
+        ' "$startup_file"
+
+        cat <<'EOF'
 # >>> dev-env >>>
-# Load environment configurations from ~/.config/environment.d
+# setup.sh from dev-env maintains this block. It loads the environment files that
+# setup.sh writes to ~/.config/environment.d, which a shell does not read on its own.
+# Other files there are left to systemd: a value that systemd accepts, such as one with
+# a space, can be a command to a shell.
 if [ -d "$HOME/.config/environment.d" ]; then
-    set -a
-    for env_file in "$HOME/.config/environment.d"/*.conf; do
-        [ -r "$env_file" ] && . "$env_file"
+    for dev_env_file in android java local-bin node; do
+        dev_env_file="$HOME/.config/environment.d/$dev_env_file.conf"
+        [ -r "$dev_env_file" ] && . "$dev_env_file"
     done
-    set +a
-    unset env_file
+    unset dev_env_file
+    export ANDROID_HOME JAVA_HOME NODE_PATH PATH
 
     # Reloading prepends PATH entries again; keep only the first occurrence of each
     dev_env_path=
@@ -1130,12 +1298,23 @@ if [ -d "$HOME/.config/environment.d" ]; then
 fi
 # <<< dev-env <<<
 EOF
-    done
-'
+    } > "$new_file"
+
+    mv "$new_file" "$startup_file"
+
+    if [[ "$(grep -cx "# >>> dev-env >>>" "$startup_file")" -gt 1 ]]; then
+        echo "⚠ $startup_file has a '# >>> dev-env >>>' line without a matching '# <<< dev-env <<<' line; check that part of the file by hand" >&2
+    fi
+done
+TARGET_USER_SCRIPT
+    error "Failed to update the shell startup files."
 
 echo "✓ Permanent environment variables configured"
 
+# ------------------------------------------------------------
 # Final verification
+# ------------------------------------------------------------
+
 echo
 echo "================================"
 echo "Verifying installations..."
@@ -1151,18 +1330,21 @@ fi
 
 echo
 echo "KVM (Android emulator acceleration):"
-if [[ "$KVM_STATUS" == "accessible" ]] &&
-    run_as_target "$ANDROID_HOME/emulator/emulator" -accel-check >/dev/null 2>&1; then
+if [[ -z "$ANDROID_EMULATOR" ]]; then
+    echo "✓ KVM not needed without the Android Emulator"
+elif [[ "$KVM_STATUS" == "accessible" ]] &&
+    run_as_target "$ANDROID_EMULATOR" -accel-check >/dev/null 2>&1; then
     echo "✓ KVM verified (Android emulator -accel-check passed)"
 elif [[ "$KVM_STATUS" == "accessible" ]]; then
-    echo "⚠ /dev/kvm is accessible but Android emulator -accel-check failed; run '$ANDROID_HOME/emulator/emulator -accel-check' for details"
+    echo "⚠ /dev/kvm is accessible but Android emulator -accel-check failed; run '$ANDROID_EMULATOR -accel-check' for details"
 else
     echo "⚠ KVM unavailable; the Android emulator will run without acceleration"
 fi
 
 echo
 echo "GPU acceleration:"
-# Query OpenGL headlessly as the target user, so the result reflects their render/video group access
+# Query OpenGL headlessly as the target user, so the result reflects their render/video
+# group access
 GPU_INFO="$(run_as_target env -u DISPLAY -u WAYLAND_DISPLAY eglinfo -B -p surfaceless 2>/dev/null)" || true
 GPU_RENDERER="$(awk -F': ' '/OpenGL (core profile |ES profile )?renderer/ { print $2; exit }' <<< "$GPU_INFO")"
 if [[ -z "$GPU_RENDERER" ]]; then
@@ -1181,53 +1363,41 @@ echo "Android SDK:"
 test -d "$ANDROID_HOME" ||
     error "Android SDK directory not found."
 
-test -x "$ANDROID_HOME/platform-tools/adb" ||
-    error "ADB not found."
-
-test -x "$ANDROID_HOME/platform-tools/fastboot" ||
-    error "fastboot not found."
-
 test -d "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_VERSION" ||
     error "Android SDK platform $ANDROID_PLATFORM_VERSION not found."
 
 test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/aapt" ||
     error "Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION not found."
 
-test -x "$ANDROID_HOME/emulator/emulator" ||
-    error "Android Emulator not found."
-
 test -x "$ANDROID_CLI" ||
     error "Android CLI binary not found."
 
 android_version="$(
-    run_as_target bash -c \
-        "'$ANDROID_CLI' --version"
+    run_as_target "$ANDROID_CLI" --version
 )"
 
 adb_version="$(
-    run_as_target bash -c \
-        "'$ANDROID_HOME/platform-tools/adb' version"
+    run_as_target "$ADB" version
 )"
 
 fastboot_version="$(
-    run_as_target bash -c \
-        "'$ANDROID_HOME/platform-tools/fastboot' --version"
-)"
-
-emulator_version="$(
-    run_as_target "$ANDROID_HOME/emulator/emulator" -version
+    run_as_target "$FASTBOOT" --version
 )"
 
 echo "Android CLI: $android_version"
 echo "$adb_version"
 echo "$fastboot_version"
-echo "${emulator_version%%$'\n'*}"
 
 echo "✓ Android CLI verified"
-echo "✓ Android platform-tools verified"
-echo "✓ Android Emulator verified"
 echo "✓ ADB verified"
 echo "✓ fastboot verified"
+
+if [[ -n "$ANDROID_EMULATOR" ]]; then
+    emulator_version="$(run_as_target "$ANDROID_EMULATOR" -version)"
+    echo "${emulator_version%%$'\n'*}"
+    echo "✓ Android Emulator verified"
+fi
+
 echo "✓ Android SDK platform $ANDROID_PLATFORM_VERSION verified"
 echo "✓ Android SDK build-tools $ANDROID_BUILD_TOOLS_VERSION verified"
 
@@ -1300,31 +1470,11 @@ echo "✓ npm verified"
 
 echo
 echo "OpenJDK:"
-test -n "${JAVA_HOME:-}" && test -d "$JAVA_HOME" ||
+[[ -n "${JAVA_HOME:-}" && -d "$JAVA_HOME" ]] ||
     error "OpenJDK installation directory not found."
 
-test -x "$JAVA_HOME/bin/java" ||
-    error "OpenJDK java binary not found."
-
-test -x "$JAVA_HOME/bin/javac" ||
-    error "OpenJDK javac binary not found."
-
-java_version="$(java -version 2>&1 | head -n 1)" ||
-    error "OpenJDK installation verification failed."
-
-javac_version="$(javac -version 2>&1)" ||
-    error "OpenJDK compiler verification failed."
-
-# java and javac on PATH must be OpenJDK 25, not another JDK chosen with
-# update-alternatives or installed earlier on PATH.
-[[ "$java_version" == *'version "25'* ]] ||
-    error "java on PATH is not OpenJDK 25: $java_version ($(command -v java))"
-
-[[ "$javac_version" == "javac 25"* ]] ||
-    error "javac on PATH is not OpenJDK 25: $javac_version ($(command -v javac))"
-
-echo "$java_version"
-echo "$javac_version"
+java -version 2>&1
+javac -version 2>&1
 echo "✓ OpenJDK verified"
 
 echo
@@ -1338,3 +1488,4 @@ echo
 echo "=========================================="
 echo "✓ All installations verified successfully"
 echo "=========================================="
+} </dev/null

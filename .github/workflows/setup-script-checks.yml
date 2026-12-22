@@ -1,0 +1,103 @@
+# Lints the scripts, and runs setup.sh in a container of each release in the
+# list below with tests/setup-script-test.sh.
+#
+# The workflow does not run on a push to main. The rule for main lets a pull
+# request merge only when it is up to date with main and these jobs have
+# passed, so the run of the pull request has already tested what main gets.
+
+name: Setup script checks
+
+on:
+  # Every pull request gets a run, whatever files it changes, so that the
+  # jobs can be required for a merge into main. GitHub reports no check for a
+  # workflow that a path filter skipped, and a required check that is never
+  # reported keeps the pull request from merging.
+  pull_request:
+  # This runs once a week, even when nothing has changed. Setup installs the
+  # current packages of each release and the current Android CLI, Go,
+  # Node.js, Playwright, Claude Code, Antigravity CLI and HMJ Agent, and a
+  # new version of any of them can break it.
+  schedule:
+    - cron: "23 4 * * 2"
+  # A run that is started by hand can check main itself, which no run on a
+  # pull request does.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new commit on a branch cancels the run of the commit before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# bash is named explicitly because GitHub then runs it with pipefail, so a
+# step fails when any command in a pipe fails. With no shell named, only the
+# last command of a pipe is checked.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No later step uses git, so the checkout does not leave the job's token
+      # in the git configuration.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # find passes every script in the repository to both commands, so that
+      # a script added later is checked without a change to this step.
+      # GitHub's Ubuntu runners come with shellcheck installed.
+      - name: Check the shell scripts
+        run: |
+          find . -name '*.sh' -not -path './.git/*' -exec bash -n {} \;
+          find . -name '*.sh' -not -path './.git/*' -exec shellcheck {} +
+
+      # The command parses the file without running it.
+      - name: Check the syntax of the test helper
+        run: node --check tests/*.js
+
+  setup-script:
+    # The name has no comma and no brackets, so that it is easy to pick as a
+    # required check in the rule for main.
+    name: setup-script on ${{ matrix.image }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      # One release that fails does not stop the runs of the others, because
+      # each result says something about its own release.
+      fail-fast: false
+      matrix:
+        # The Ubuntu tags name a release, because "latest" moves to the next
+        # release without a change to this file. The container has the
+        # architecture of its runner. Setup downloads other builds of the
+        # Android CLI, Go and Node.js on arm64 and takes adb and fastboot
+        # from APT there, so one release runs on an arm64 runner too.
+        include:
+          - image: debian:stable
+            arch: amd64
+            runner: ubuntu-latest
+          - image: ubuntu:26.04
+            arch: amd64
+            runner: ubuntu-latest
+          - image: ubuntu:24.04
+            arch: amd64
+            runner: ubuntu-latest
+          - image: debian:stable
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      # No later step uses git, so the checkout does not leave the job's token
+      # in the git configuration.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the setup script in a container and check the result
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: tests/setup-script-test.sh "$IMAGE"
